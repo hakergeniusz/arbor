@@ -26,6 +26,23 @@ packaging/scripts/build-flatpak.sh                   # flatpak-builder → .flat
 packaging/scripts/build-portable.sh                  # debian:trixie binary → .tar.zst
 ```
 
+## CI
+
+`.github/workflows/release.yml` builds the same artifact set on GitHub
+Actions, either on a `v*` tag push or on demand for an existing tag:
+
+```
+gh workflow run release.yml --ref implementer/arbor \
+    -f tag=v51.0.0-beta.3 -f publish=true
+```
+
+The Debian/Fedora/portable jobs reuse the container scripts above, the Arch
+job runs `packaging/scripts/in-arch.sh` inside `archlinux`, and the Flatpak
+job installs the GNOME 51 SDK on the runner. Every job uploads its artifact
+to the workflow run; a `checksums` job adds `SHA256SUMS.txt`. With
+`publish=true` (or on a tag push) the artifacts are attached to the tag's
+GitHub Release, otherwise they stay downloadable from the run.
+
 ## Debian
 
 ```

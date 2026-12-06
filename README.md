@@ -34,10 +34,14 @@ described in `docs/09-test-scenarios.md`; implementation evidence in
 
 | Format | Location | Status |
 |---|---|---|
-| Debian | `packaging/debian/` (`dpkg-buildpackage` from repo root) | provided, not built in CI |
-| RPM | `packaging/rpm/arbor.spec` (`rpmbuild -ba`) | provided, not built in CI |
-| Arch | `packaging/arch/PKGBUILD` (`makepkg`) | provided, not built in CI |
-| Flatpak | `packaging/flatpak/io.github.hakergeniusz.Arbor.json` | provided, not built in CI |
+| Debian | `packaging/debian/` (`dpkg-buildpackage` from repo root) | built by the release workflow |
+| RPM | `packaging/rpm/arbor.spec` (`rpmbuild -ba`) | built by the release workflow |
+| Arch | `packaging/arch/PKGBUILD` (`makepkg`) | built by the release workflow |
+| Flatpak | `packaging/flatpak/io.github.hakergeniusz.Arbor.json` | built by the release workflow |
+
+Release artifacts are built on GitHub Actions by `.github/workflows/release.yml`
+(a `v*` tag push or a manual dispatch for an existing tag); see
+`packaging/README.md`.
 
 All targets cover `x86_64` and `aarch64` (`arch: any`, `%{rust_tier1_arches}`,
 `arch=('x86_64' 'aarch64')`); only `x86_64` was exercised locally.

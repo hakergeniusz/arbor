@@ -1,0 +1,224 @@
+name: Release artifacts
+
+# Builds the beta.3-style release artifact set for a tag on GitHub Actions:
+# source tarball, deb, rpm, Arch package, Flatpak bundle, portable tarball
+# and SHA256SUMS.txt. Triggered by a v* tag push or on demand:
+#
+#   gh workflow run release.yml --ref implementer/arbor \
+#       -f tag=v51.0.0-beta.3 -f publish=true
+#
+# publish=true (or any tag push) attaches the artifacts to the tag's GitHub
+# Release; otherwise they stay on the workflow run.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to build (it must already exist)
+        required: true
+        default: v51.0.0-beta.3
+        type: string
+      publish:
+        description: Attach the artifacts to the GitHub Release for the tag
+        required: false
+        default: false
+        type: boolean
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  TAG: ${{ github.event.inputs.tag || github.ref_name }}
+
+jobs:
+  source:
+    name: Source tarball
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out the release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+          fetch-depth: 0
+          fetch-tags: true
+      - name: Cut the source tarball
+        run: packaging/scripts/make-tarball.sh "$TAG"
+      - name: Upload the source tarball
+        uses: actions/upload-artifact@v4
+        with:
+          name: source
+          path: dist/arbor-${{ env.TAG }}.tar.gz
+          if-no-files-found: error
+
+  deb:
+    name: Debian package
+    needs: source
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: source
+          path: dist
+      - name: Build the .deb in ubuntu:25.10
+        run: packaging/scripts/build-deb.sh "$TAG"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: deb
+          path: dist/*.deb
+          if-no-files-found: error
+
+  rpm:
+    name: Fedora RPM
+    needs: source
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: source
+          path: dist
+      - name: Build the .rpm in fedora:latest
+        run: packaging/scripts/build-rpm.sh "$TAG"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rpm
+          path: dist/*.rpm
+          if-no-files-found: error
+
+  arch:
+    name: Arch package
+    needs: source
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: source
+          path: dist
+      - name: Build the Arch package in archlinux
+        run: |
+          sudo docker run --rm \
+            -v "$PWD:/src:ro" -v "$PWD/dist:/out" \
+            archlinux:latest bash /src/packaging/scripts/in-arch.sh "$TAG"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: arch
+          path: dist/*.pkg.tar.zst
+          if-no-files-found: error
+
+  flatpak:
+    name: Flatpak bundle
+    needs: source
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - name: Install flatpak-builder and the GNOME 51 SDK
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y flatpak flatpak-builder git
+          # ubuntu 24.04+ restricts unprivileged user namespaces via AppArmor,
+          # which breaks the flatpak-builder sandbox on hosted runners
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          flatpak remote-add --user --if-not-exists flathub \
+            https://flathub.org/repo/flathub.flatpakrepo
+          flatpak install --user --noninteractive -y flathub \
+            org.gnome.Platform//51 \
+            org.gnome.Sdk//51 \
+            org.freedesktop.Sdk.Extension.rust-stable//26.08
+      - name: Build the Flatpak bundle
+        run: |
+          rm -rf dist/flatpak-build dist/flatpak-repo
+          flatpak-builder --user --force-clean --disable-rofiles-fuse \
+            --repo=dist/flatpak-repo \
+            dist/flatpak-build \
+            packaging/flatpak/io.github.hakergeniusz.Arbor.json
+          flatpak build-bundle dist/flatpak-repo \
+            "dist/arbor-${TAG#v}-x86_64.flatpak" io.github.hakergeniusz.Arbor
+      - uses: actions/upload-artifact@v4
+        with:
+          name: flatpak
+          path: dist/*.flatpak
+          if-no-files-found: error
+
+  portable:
+    name: Portable tarball
+    needs: source
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: source
+          path: dist
+      - name: Build the portable .tar.zst in ubuntu:25.10
+        run: packaging/scripts/build-portable.sh "$TAG"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: portable
+          path: dist/*-portable-*.tar.zst
+          if-no-files-found: error
+
+  checksums:
+    name: Checksums
+    needs: [source, deb, rpm, arch, flatpak, portable]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd dist
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: checksums
+          path: dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+  release:
+    name: GitHub Release
+    needs: checksums
+    if: github.event_name == 'push' || github.event.inputs.publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Attach the artifacts to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --title "Arbor ${TAG#v}" --generate-notes --verify-tag
+          fi
+          gh release upload "$TAG" dist/* --clobber
