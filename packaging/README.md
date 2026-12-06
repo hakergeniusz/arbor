@@ -32,7 +32,7 @@ packaging/scripts/build-portable.sh                  # debian:trixie binary → 
 Actions, either on a `v*` tag push or on demand for an existing tag:
 
 ```
-gh workflow run release.yml --ref implementer/arbor \
+gh workflow run release.yml --ref main \
     -f tag=v51.0.0-beta.3 -f publish=true
 ```
 

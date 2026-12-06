@@ -16,7 +16,12 @@ pacman -Syu --noconfirm --needed \
 useradd -m builder
 work=/work
 mkdir -p "$work"
-cp "$src/packaging/arch/PKGBUILD" "$work/"
+# The PKGBUILD comes from the release tarball itself, so the package always
+# matches the tag even when the checkout has moved on.
+tmp=$(mktemp -d)
+tar xzf "$src/dist/arbor-${tag}.tar.gz" -C "$tmp" "arbor-${tag}/packaging/arch/PKGBUILD"
+cp "$tmp/arbor-${tag}/packaging/arch/PKGBUILD" "$work/"
+rm -rf "$tmp"
 cp "$src/dist/arbor-${tag}.tar.gz" "$work/"
 chown -R builder "$work"
 
