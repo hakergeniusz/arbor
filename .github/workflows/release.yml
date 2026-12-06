@@ -73,6 +73,13 @@ jobs:
           path: dist
       - name: Build the .deb in ubuntu:25.10
         run: packaging/scripts/build-deb.sh "$TAG"
+      - name: Normalize the .deb name
+        # GitHub Release assets cannot contain '~' (it is silently replaced
+        # with '.'), so publish the file under the name users will download.
+        run: |
+          for deb in dist/*.deb; do
+            mv "$deb" "$(printf '%s' "$deb" | tr '~' '.')"
+          done
       - uses: actions/upload-artifact@v4
         with:
           name: deb
