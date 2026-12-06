@@ -224,6 +224,7 @@ jobs:
       - name: Attach the artifacts to the release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           if ! gh release view "$TAG" >/dev/null 2>&1; then
             gh release create "$TAG" --title "Arbor ${TAG#v}" --generate-notes --verify-tag
