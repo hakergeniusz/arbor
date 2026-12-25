@@ -16,13 +16,19 @@ All items are **Observed** unless labeled otherwise. Scenario references
    location, always bypassing the on-disk scan cache. (S23)
 
 **Arbor's on-disk scan cache.** Finished scans are cached under
-`$XDG_CACHE_HOME/arbor/scans/` and reused on the next open. A cache snapshot
-expires after **12 hours** (older snapshots are ignored and deleted). Opening
-a folder with a valid cached snapshot shows it instantly (stale-while-
-revalidate): a live scan immediately streams in on top of the cached tree,
-rows and charts converge to the on-disk state, and the refreshed scan
-rewrites the cache file. The Refresh button and Ctrl+R always perform a full
-fresh scan and never read the cache.
+`$XDG_CACHE_HOME/arbor/scans/` (fallback: `$HOME/.cache/arbor/scans/`) and
+reused on the next open. A cache snapshot expires after **12 hours** (measured
+from scan completion): older snapshots are ignored, and an expired file is
+deleted — deletion is best effort and happens on a later access or cache
+prune, errors are ignored, and a snapshot that cannot be deleted may remain
+on disk. Opening a folder with a valid cached snapshot shows it instantly
+(stale-while-revalidate): a live scan immediately streams in on top of the
+cached tree, rows and charts converge to the on-disk state (a folder that
+became empty is cleared via an authoritative empty listing), and the
+refreshed scan republishes the cache atomically (rename). Publication is
+best effort — if it fails (log line only), the previous snapshot remains
+usable and the fresh scan result is still shown. The Refresh button and
+Ctrl+R always perform a full fresh scan and never read the cache.
 
 ### The “Select Folder” chooser (Observed)
 

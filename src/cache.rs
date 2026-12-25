@@ -186,26 +186,46 @@ impl Writer {
         Some(index)
     }
 
-    /// Finish the stream: patch the node count, move the temp file into
-    /// place, prune old entries. Failures are silently non-fatal.
-    pub fn finish(mut self) {
+    /// Finish the stream: patch the node count and the completion
+    /// timestamp, move the temp file into place, prune old entries.
+    /// Returns true only when the refreshed snapshot was renamed into
+    /// place — publication is best effort, so callers should log on false.
+    pub fn finish(mut self) -> bool {
         let _ = self.out.flush();
-        // Patch the node count in the header (fixed offset: magic 9 + count 4).
+        // Patch the node count and the completion timestamp in the header
+        // (fixed offsets: magic 9 + count 4, then root mtime 8).
         // The BufWriter stays open (nothing is written through it anymore;
         // its Drop flushes an empty buffer) — Unix allows the concurrent
         // second handle and the rename of an open file.
+        let mut ok = true;
         if let Some(mut f) = std::fs::OpenOptions::new()
             .write(true)
             .open(&self.tmp_path)
             .ok()
         {
             use std::io::{Seek, SeekFrom};
-            let _ = f.seek(SeekFrom::Start(MAGIC.len() as u64));
-            let _ = f.write_all(&self.node_count.to_le_bytes());
+            if f.seek(SeekFrom::Start(MAGIC.len() as u64)).is_err()
+                || f.write_all(&self.node_count.to_le_bytes()).is_err()
+                || f.seek(SeekFrom::Start(MAGIC.len() as u64 + 12)).is_err()
+                || f.write_all(&now_secs().to_le_bytes()).is_err()
+            {
+                ok = false;
+            }
+        } else {
+            ok = false;
         }
         self.finished = true; // the temp file becomes the real cache below
-        let _ = std::fs::rename(&self.tmp_path, &self.final_path);
-        prune_old_cache_files(&self.final_path);
+        // Written all fields or not, only publish the rename when the
+        // header is intact; otherwise keep the old snapshot.
+        if ok {
+            ok = std::fs::rename(&self.tmp_path, &self.final_path).is_ok();
+        }
+        if ok {
+            prune_old_cache_files(&self.final_path);
+        } else {
+            let _ = std::fs::remove_file(&self.tmp_path);
+        }
+        ok
     }
 }
 
@@ -290,8 +310,24 @@ fn is_expired(scanned_at: u64) -> bool {
 
 /// Best-effort removal of an expired snapshot (errors are ignored — the
 /// file is useless anyway and prune will get it eventually).
-fn remove_expired(path: &Path) {
+///
+/// `origin` is the (dev, inode) pair of the open handle we decoded. A cache
+/// writer may concurrently publish a fresh snapshot over the same path;
+/// only remove the file if it is still the same inode we read, so a fresh
+/// replacement is never deleted out from under the next reader.
+fn remove_expired(path: &Path, origin: (u64, u64)) {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(meta) = std::fs::metadata(path) else { return };
+    if (meta.dev(), meta.ino()) != origin {
+        return;
+    }
     let _ = std::fs::remove_file(path);
+}
+
+/// (dev, inode) of an open handle — identity of the file instance.
+fn file_identity(f: &std::fs::File) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    f.metadata().ok().map(|m| (m.dev(), m.ino()))
 }
 
 /// Read just the cache header for `root`. An expired snapshot counts as
@@ -299,6 +335,7 @@ fn remove_expired(path: &Path) {
 pub fn peek(root: &Path) -> Option<SnapshotInfo> {
     let path = cache_path(root)?;
     let file = std::fs::File::open(&path).ok()?;
+    let origin = file_identity(&file);
     let mut r = BufReader::new(file);
     let mut magic = [0u8; 9];
     r.read_exact(&mut magic).ok()?;
@@ -319,7 +356,9 @@ pub fn peek(root: &Path) -> Option<SnapshotInfo> {
         return None;
     }
     if is_expired(scanned_at) {
-        remove_expired(&path);
+        if let Some(origin) = origin {
+            remove_expired(&path, origin);
+        }
         return None;
     }
     Some(SnapshotInfo {
@@ -343,6 +382,7 @@ pub(crate) fn load_in(base: &Path, root: &Path) -> Option<CachedScan> {
 
 fn load_at(path: &Path, root: &Path) -> Option<CachedScan> {
     let file = std::fs::File::open(path).ok()?;
+    let origin = file_identity(&file);
     let mut r = BufReader::with_capacity(1 << 20, file);
 
     let mut magic = [0u8; 9];
@@ -364,7 +404,9 @@ fn load_at(path: &Path, root: &Path) -> Option<CachedScan> {
         return None;
     }
     if is_expired(scanned_at) {
-        remove_expired(path);
+        if let Some(origin) = origin {
+            remove_expired(path, origin);
+        }
         return None;
     }
 

@@ -43,17 +43,40 @@ pub fn set_for_tests(lang: Lang) {
     let _ = LANG.set(lang);
 }
 
+/// Parse one locale value (e.g. "pl_PL.UTF-8@euro") into a language.
+/// "C" and "POSIX" are not languages — they map to no language.
+fn from_locale(v: &str) -> Option<Lang> {
+    let v = v.trim();
+    if v.is_empty() || v == "C" || v == "POSIX" {
+        return None;
+    }
+    Lang::from_code(v.split(['.', '@']).next().unwrap_or("").trim())
+}
+
+/// Locale resolution, gettext-style:
+/// `$ARBOR_LANG` (explicit override) → `LANGUAGE` → `LC_ALL` → `LC_MESSAGES` → `LANG`.
+/// A locale of "C"/"POSIX" disables translations entirely (English), matching
+/// gettext: LANGUAGE is ignored when the locale is C.
 fn detect() -> Lang {
-    for var in [ENV_VAR, "LANGUAGE", "LC_ALL", "LC_MESSAGES", "LANG"] {
-        let Ok(val) = std::env::var(var) else { continue };
-        for part in val.split(':') {
-            let base = part.split(['.', '@']).next().unwrap_or("").trim();
-            if let Some(lang) = Lang::from_code(base) {
-                return lang;
+    if let Ok(v) = std::env::var(ENV_VAR) {
+        return from_locale(&v).unwrap_or(Lang::English);
+    }
+    let effective = ["LC_ALL", "LC_MESSAGES", "LANG"]
+        .iter()
+        .filter_map(|k| std::env::var(k).ok())
+        .map(|v| v.trim().to_string())
+        .find(|v| !v.is_empty());
+    let is_c = effective.as_deref().is_none_or(|e| e == "C" || e == "POSIX");
+    if !is_c {
+        if let Ok(v) = std::env::var("LANGUAGE") {
+            for part in v.split(':') {
+                if let Some(lang) = from_locale(part) {
+                    return lang;
+                }
             }
         }
     }
-    Lang::English
+    effective.and_then(|e| from_locale(&e)).unwrap_or(Lang::English)
 }
 
 /// The language the UI uses (detected once on first use).
@@ -129,7 +152,7 @@ fn pl(key: &'static str) -> Option<&'static str> {
         "Scanning…" => "Skanowanie…",
         "Refreshing…" => "Odświeżanie…",
         "Restored scan from cache ({})" => "Przywrócono skan z pamięci podręcznej ({})",
-        "{} items · {} scanned" => "{} elementów · przeskanowano {}",
+        "{} · {} scanned" => "{} · przeskanowano {}",
         "“{}” is not a valid folder" => "„{}” nie jest prawidłowym folderem",
         "Could not refresh “{}” — showing cached data" => "Nie udało się odświeżyć „{}” — pokazywanie danych z pamięci podręcznej",
         "Failed to open file" => "Nie udało się otworzyć pliku",
@@ -222,7 +245,7 @@ fn de(key: &'static str) -> Option<&'static str> {
         "Scanning…" => "Scannen…",
         "Refreshing…" => "Aktualisieren…",
         "Restored scan from cache ({})" => "Scan aus dem Cache wiederhergestellt ({})",
-        "{} items · {} scanned" => "{} Elemente · {} gescannt",
+        "{} · {} scanned" => "{} · {} gescannt",
         "“{}” is not a valid folder" => "„{}“ ist kein gültiger Ordner",
         "Could not refresh “{}” — showing cached data" => "„{}“ konnte nicht aktualisiert werden — zwischengespeicherte Daten werden angezeigt",
         "Failed to open file" => "Datei konnte nicht geöffnet werden",
@@ -315,7 +338,7 @@ fn fr(key: &'static str) -> Option<&'static str> {
         "Scanning…" => "Analyse en cours…",
         "Refreshing…" => "Actualisation…",
         "Restored scan from cache ({})" => "Analyse restaurée depuis le cache ({})",
-        "{} items · {} scanned" => "{} éléments · {} analysés",
+        "{} · {} scanned" => "{} · {} analysés",
         "“{}” is not a valid folder" => "« {} » n’est pas un dossier valide",
         "Could not refresh “{}” — showing cached data" => "Impossible d’actualiser « {} » — affichage des données en cache",
         "Failed to open file" => "Impossible d’ouvrir le fichier",
@@ -408,7 +431,7 @@ fn es(key: &'static str) -> Option<&'static str> {
         "Scanning…" => "Analizando…",
         "Refreshing…" => "Actualizando…",
         "Restored scan from cache ({})" => "Análisis restaurado desde la caché ({})",
-        "{} items · {} scanned" => "{} elementos · {} analizados",
+        "{} · {} scanned" => "{} · {} analizados",
         "“{}” is not a valid folder" => "«{}» no es una carpeta válida",
         "Could not refresh “{}” — showing cached data" => "No se pudo actualizar «{}» — mostrando datos en caché",
         "Failed to open file" => "No se pudo abrir el archivo",

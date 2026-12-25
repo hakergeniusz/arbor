@@ -24,8 +24,26 @@ pub fn size(bytes: u64) -> String {
     glib::format_size(bytes).to_string()
 }
 
-/// Format an item count, e.g. `28 items` / `1 item`.
+/// Polish counting plural: 1 item, 2–4 (and x2–x4 except x12–x14) take the
+/// paucal ("2 elementy"), everything else the genitive plural
+/// ("5 elementów", "12–14 elementów").
+fn items_polish(count: u64) -> String {
+    let n10 = count % 10;
+    let n100 = count % 100;
+    if count == 1 {
+        return "1 element".to_string();
+    }
+    if (2..=4).contains(&n10) && !(12..=14).contains(&n100) {
+        return format!("{count} elementy");
+    }
+    format!("{count} elementów")
+}
+
+/// Format an item count, e.g. `28 items` / `1 item` (Polish: `28 elementów`).
 pub fn items(count: u64) -> String {
+    if crate::i18n::current() == crate::i18n::Lang::Polish {
+        return items_polish(count);
+    }
     if count == 1 {
         tr("1 item").to_string()
     } else {
@@ -84,6 +102,20 @@ mod tests {
         assert_eq!(size(1_000_000), format!("1.0{NBSP}MB"));
         assert_eq!(size(40), "40 bytes");
         assert_eq!(size(0), "0 bytes");
+    }
+
+    #[test]
+    fn polish_plurals() {
+        assert_eq!(items_polish(1), "1 element");
+        assert_eq!(items_polish(2), "2 elementy");
+        assert_eq!(items_polish(4), "4 elementy");
+        assert_eq!(items_polish(5), "5 elementów");
+        assert_eq!(items_polish(11), "11 elementów");
+        assert_eq!(items_polish(12), "12 elementów");
+        assert_eq!(items_polish(14), "14 elementów");
+        assert_eq!(items_polish(21), "21 elementów");
+        assert_eq!(items_polish(22), "22 elementy");
+        assert_eq!(items_polish(112), "112 elementów");
     }
 
     #[test]

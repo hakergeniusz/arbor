@@ -76,6 +76,12 @@ struct WindowState {
     current: Option<PathBuf>,
     /// Running scan handle, if any.
     scan: Option<ScanHandle>,
+    /// Monotonically increasing operation generation. Every scan launch and
+    /// every location open bumps it; drain callbacks and deferred cache
+    /// restores carry the generation they started with and are ignored
+    /// when it no longer matches — a superseded scan can no longer inject
+    /// stale updates into the successor's tree.
+    scan_gen: u64,
     /// Measured scan tree root (None until the first DirListed arrives).
     tree: Option<DisplayNode>,
     /// Folders expanded inline in the list.
@@ -114,6 +120,27 @@ struct WindowState {
     rings_cache: Option<(u64, PathBuf, Rc<ChartNode>)>,
     /// Cached treemap projection of the treemap source folder.
     treemap_cache: Option<(u64, PathBuf, Rc<ChartNode>)>,
+}
+
+
+/// Reset a measured directory to its own contribution (unmeasured), so a
+/// fresh listing — or proof of emptiness, via DirListedEmpty — replaces the
+/// cached children instead of stacking on top of them. Returns true when a
+/// measured node was reset.
+fn drop_stale_children(state: &mut WindowState, path: &Path) -> bool {
+    let Some(tree) = state.tree.as_mut() else { return false };
+    let Some(node) = tree.find_mut(path) else { return false };
+    if !node.is_dir || !node.measured {
+        return false;
+    }
+    node.clear_children();
+    // Reset to a fresh-scan look: own data only, unmeasured (amber) until
+    // this folder's new DirMeasured arrives — finalize_from_children would
+    // wrongly flag the partial numbers as final.
+    node.size = node.own_size;
+    node.items = 1;
+    node.measured = false;
+    true
 }
 
 impl ArborUi {
@@ -216,6 +243,7 @@ impl ArborUi {
                 mode: ChartMode::Rings,
                 current: None,
                 scan: None,
+                scan_gen: 0,
                 tree: None,
                 expanded: HashSet::new(),
                 current_folder: PathBuf::new(),
@@ -666,9 +694,18 @@ impl ArborUi {
                 self.result_view
                     .set_scan_progress(true, Some(tr("Loading cached scan…")));
                 self.state.borrow_mut().pending_cache = Some(receiver);
+                // Generation captured when the restore was requested; a newer
+                // open/scan bumps it, which drops the stale result below.
+                let restore_gen = self.state.borrow().scan_gen;
                 let ui = self.clone();
                 let path = path.to_path_buf();
                 glib::timeout_add_local(std::time::Duration::from_millis(16), move || {
+                    if ui.state.borrow().scan_gen != restore_gen {
+                        // A newer open superseded this restore; its result
+                        // must not install over the newer view.
+                        ui.state.borrow_mut().pending_cache = None;
+                        return glib::ControlFlow::Break;
+                    }
                     let outcome = {
                         let mut state = ui.state.borrow_mut();
                         let Some(receiver) = state.pending_cache.as_mut() else {
@@ -818,8 +855,11 @@ impl ArborUi {
     }
 
     fn launch_scan(self: &Rc<Self>, path: &Path, merge: bool) {
-        {
+        let generation = {
             let mut state = self.state.borrow_mut();
+            // Invalidate any drain/cache-restore work from the previous
+            // operation before this one starts.
+            state.scan_gen += 1;
             state.current = Some(path.to_path_buf());
             state.current_folder = path.to_path_buf();
             state.scan_entries = 0;
@@ -837,7 +877,8 @@ impl ArborUi {
                 state.expanded.clear();
                 state.pending_autoselect = true;
             }
-        }
+            state.scan_gen
+        };
 
         if merge {
             // Keep the restored view; only the progress bar signals the
@@ -869,7 +910,46 @@ impl ArborUi {
         // idle. Repaints throttle in `repaint_rows`.
         let queue: Rc<RefCell<Option<std::sync::mpsc::Receiver<ScanUpdate>>>> =
             Rc::new(RefCell::new(Some(receiver)));
-        arm_idle(self, &queue);
+        arm_idle(self, &queue, generation);
+    }
+
+    /// Resolve `current_folder` against the scanned tree: if revalidation
+    /// removed it (e.g. the folder was deleted on disk), walk up to the
+    /// nearest surviving ancestor and refresh the navigation display.
+    fn ensure_current_folder(self: &Rc<Self>) {
+        let new_current = {
+            let state = self.state.borrow();
+            let Some(tree) = state.tree.as_ref() else { return };
+            if tree.find(&state.current_folder).is_some() {
+                return;
+            }
+            let mut node = state.current_folder.clone();
+            let mut found = None;
+            loop {
+                if !node.pop() {
+                    break; // nothing surviving; keep the previous folder
+                }
+                if tree.find(&node).is_some() {
+                    found = Some(node);
+                    break;
+                }
+            }
+            found
+        };
+        let Some(new_current) = new_current else { return };
+        {
+            let mut state = self.state.borrow_mut();
+            state.current_folder = new_current.clone();
+        }
+        let chain = self.breadcrumb_chain(&new_current);
+        self.set_breadcrumb(&chain);
+        self.window.set_title(Some(&self.display_name(&new_current)));
+        self.pill_icon.set_icon_name(Some(if new_current == glib::home_dir() {
+            "user-home-symbolic"
+        } else {
+            "folder-symbolic"
+        }));
+        self.rebuild_rows();
     }
 
     /// Navigate within the running/finished scan result (docs/02 §3).
@@ -945,27 +1025,12 @@ impl ArborUi {
                     // removes them from duplicate detection (which looks at
                     // the parent's current children), so no path set needs
                     // pruning here.
-                    let parents: HashSet<&Path> = entries
+                    let parents: Vec<&Path> = entries
                         .iter()
                         .filter_map(|e| e.path.parent())
                         .collect();
-                    let WindowState { tree, .. } = &mut *state;
-                    if let Some(tree) = tree.as_mut() {
-                        for parent in parents {
-                            if let Some(node) = tree.find_mut(parent) {
-                                if node.is_dir && node.measured {
-                                    node.clear_children();
-                                    // Reset to a fresh-scan look: own data
-                                    // only, unmeasured (amber) until this
-                                    // folder's new DirMeasured arrives -
-                                    // finalize_from_children would wrongly
-                                    // flag the partial numbers as final.
-                                    node.size = node.own_size;
-                                    node.items = 1;
-                                    node.measured = false;
-                                }
-                            }
-                        }
+                    for parent in parents {
+                        drop_stale_children(&mut state, parent);
                     }
                     // Merge entries under their own parents (shared with the
                     // protocol tests). The batch is consumed: both the names
@@ -981,6 +1046,28 @@ impl ArborUi {
                     *rows_dirty = true;
                     *tree_gen += 1;
                 }
+            }
+            ScanUpdate::DirListedEmpty { path } => {
+                let mut state = self.state.borrow_mut();
+                if state.tree.is_none() {
+                    // Empty scan root: create it so the result view can
+                    // settle on an empty (measured) result instead of a
+                    // spinner forever. DirMeasured fills in the numbers.
+                    state.tree = Some(DisplayNode::new_dir(&EntryMeta {
+                        name: self.display_name(&path),
+                        path: path.clone(),
+                        is_dir: true,
+                        error: false,
+                        own_size: 0,
+                        mtime: None,
+                    }));
+                } else {
+                    // The fresh listing found nothing here: drop the cached
+                    // children instead of leaving stale rows in place.
+                    drop_stale_children(&mut state, &path);
+                }
+                state.rows_dirty = true;
+                state.tree_gen += 1;
             }
             ScanUpdate::DirMeasured { path, size, items, error, mtime } => {
                 let mut state = self.state.borrow_mut();
@@ -1004,6 +1091,7 @@ impl ArborUi {
                 // Charts become visible first so the forced repaint below
                 // projects them (the projection is skipped while hidden).
                 self.show_chart_page();
+                self.ensure_current_folder();
                 self.repaint_rows(true);
                 // Recents and the start-page rebuild (procfs/GIO mount
                 // queries, a synchronous settings write) run after the
@@ -1079,8 +1167,19 @@ impl ArborUi {
                 .unwrap_or_else(|_| glib::DateTime::from_unix_local(0).unwrap());
             build_rows(current, &state.expanded, state.sort, &now)
         };
-        self.result_view.set_rows(&rows);
+        self.set_rows_preserving_selection(rows);
         self.update_charts();
+    }
+
+    /// Set rows without dropping the user's selection: `set_rows` clears it,
+    /// so the selected path is captured first and re-selected afterwards
+    /// when it still exists in the rebuilt rows.
+    fn set_rows_preserving_selection(&self, rows: Vec<ScanRow>) {
+        let selected = self.result_view.selected_row().map(|r| r.path().to_string());
+        self.result_view.set_rows(&rows);
+        if let Some(path) = selected {
+            self.result_view.select_row_by_path(&std::path::Path::new(&path));
+        }
     }
 
     /// Throttled repaint while a scan streams in (docs/03 §5 progressive
@@ -1113,7 +1212,7 @@ impl ArborUi {
                     .unwrap_or_else(|_| glib::DateTime::from_unix_local(0).unwrap());
                 build_rows(current, &state.expanded, state.sort, &now)
             };
-            self.result_view.set_rows(&rows);
+            self.set_rows_preserving_selection(rows);
             {
                 let mut state = self.state.borrow_mut();
                 state.rows_dirty = false;
@@ -1124,8 +1223,8 @@ impl ArborUi {
             if self.state.borrow().scan.is_some() {
                 let state = self.state.borrow();
                 let text = trf!(
-                    "{} items · {} scanned",
-                    state.scan_entries,
+                    "{} · {} scanned",
+                    crate::format::items(state.scan_entries),
                     crate::format::size(state.scan_bytes)
                 );
                 self.result_view.set_scan_progress(true, Some(&text));
@@ -1282,7 +1381,11 @@ impl ArborUi {
     }
 
     fn cancel_scan(&self) {
-        self.state.borrow_mut().scan = None; // Drop cancels + joins the worker.
+        let mut state = self.state.borrow_mut();
+        // Invalidate the running scan's drain callbacks; a new scan (or an
+        // explicit cancel) must not see its stale updates.
+        state.scan_gen += 1;
+        state.scan = None; // Drop cancels + joins the worker.
     }
 
     /// The location currently shown in the result view, if any.
@@ -1439,6 +1542,11 @@ impl ArborUi {
             eprintln!("arbor: trash failed for {}: {err}", path.display());
             return;
         }
+        // Cancel any in-flight scan before removing the row: a listing
+        // captured before the move would otherwise re-add it after the
+        // optimistic detach, and the streaming writer could retain the
+        // pre-move observation for the next open.
+        self.cancel_scan();
         {
             let mut state = self.state.borrow_mut();
             if let Some(tree) = state.tree.as_mut() {
@@ -1542,7 +1650,15 @@ enum DrainFlow {
 type ScanQueue = Rc<RefCell<Option<std::sync::mpsc::Receiver<ScanUpdate>>>>;
 
 /// Process scan updates for up to `DRAIN_BUDGET_MS` of wall time.
-fn drain_tick(ui: &Rc<ArborUi>, queue: &ScanQueue) -> DrainFlow {
+///
+/// `gen` is the operation generation the drain belongs to; if a newer scan
+/// or location open superseded it, the queue is dropped unprocessed —
+/// superseded updates must not touch the current tree.
+fn drain_tick(ui: &Rc<ArborUi>, queue: &ScanQueue, generation: u64) -> DrainFlow {
+    if ui.state.borrow().scan_gen != generation {
+        *queue.borrow_mut() = None;
+        return DrainFlow::Done;
+    }
     const DRAIN_BUDGET_MS: u64 = 10;
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(DRAIN_BUDGET_MS);
     loop {
@@ -1567,6 +1683,12 @@ fn drain_tick(ui: &Rc<ArborUi>, queue: &ScanQueue) -> DrainFlow {
                 }
             }
         };
+        // A newer operation may have started while we were parked in
+        // try_recv; never apply superseded updates.
+        if ui.state.borrow().scan_gen != generation {
+            *queue.borrow_mut() = None;
+            return DrainFlow::Done;
+        }
         let terminal = matches!(
             update,
             ScanUpdate::Finished { .. }
@@ -1588,12 +1710,12 @@ fn drain_tick(ui: &Rc<ArborUi>, queue: &ScanQueue) -> DrainFlow {
 
 /// Run the drain on the idle source (runs after input/redraw each
 /// iteration — full spare duty cycle without starving the frame clock).
-fn arm_idle(ui: &Rc<ArborUi>, queue: &ScanQueue) {
+fn arm_idle(ui: &Rc<ArborUi>, queue: &ScanQueue, generation: u64) {
     let (ui, queue) = (ui.clone(), queue.clone());
-    glib::idle_add_local(move || match drain_tick(&ui, &queue) {
+    glib::idle_add_local(move || match drain_tick(&ui, &queue, generation) {
         DrainFlow::Stay => glib::ControlFlow::Continue,
         DrainFlow::Poll => {
-            arm_poll(&ui, &queue);
+            arm_poll(&ui, &queue, generation);
             glib::ControlFlow::Break // Break removes the idle source
         }
         DrainFlow::Done => glib::ControlFlow::Break,
@@ -1602,12 +1724,12 @@ fn arm_idle(ui: &Rc<ArborUi>, queue: &ScanQueue) {
 
 /// Queue is empty: poll every 16 ms until work reappears, then hand back
 /// to the idle pump. Costs nothing while nothing arrives.
-fn arm_poll(ui: &Rc<ArborUi>, queue: &ScanQueue) {
+fn arm_poll(ui: &Rc<ArborUi>, queue: &ScanQueue, generation: u64) {
     let (ui, queue) = (ui.clone(), queue.clone());
     glib::timeout_add_local(std::time::Duration::from_millis(16), move || {
-        match drain_tick(&ui, &queue) {
+        match drain_tick(&ui, &queue, generation) {
             DrainFlow::Stay => {
-                arm_idle(&ui, &queue);
+                arm_idle(&ui, &queue, generation);
                 glib::ControlFlow::Break // Break removes the poll source
             }
             DrainFlow::Poll => glib::ControlFlow::Continue,

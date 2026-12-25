@@ -29,6 +29,11 @@ use crate::models::{node_contribution, DisplayNode, EntryMeta};
 pub enum ScanUpdate {
     /// A directory's direct entries have been read and stat'ed.
     DirListed { entries: Vec<EntryMeta> },
+    /// A directory's direct entries were read and it has none left
+    /// (or all were filtered out). Carries the directory's path: keeps the
+    /// cache-restore path able to drop stale cached children even when a
+    /// folder became empty since the snapshot was taken.
+    DirListedEmpty { path: std::path::PathBuf },
     /// A folder's subtree aggregate is final.
     DirMeasured {
         path: PathBuf,
@@ -227,7 +232,14 @@ fn run_scan(
     };
     // The root listing goes out on its own even when empty, so the UI can
     // create the root node (and show an empty result) immediately.
-    emit.list_now(entry_metas(&entries));
+    let root_metas = entry_metas(&entries);
+    if root_metas.is_empty() {
+        emit.send(ScanUpdate::DirListedEmpty {
+            path: root.to_path_buf(),
+        });
+    } else {
+        emit.list_now(root_metas);
+    }
 
     let root_meta_size = node_contribution(meta.size(), meta.blocks());
     let root_record = writer.as_mut().and_then(|w| {
@@ -287,7 +299,9 @@ fn run_scan(
                 // on the worker.
             } else {
                 if let Some(w) = writer.take() {
-                    w.finish();
+                    if !w.finish() {
+                        eprintln!("arbor: scan finished but the cache could not be published; snapshot kept");
+                    }
                 }
                 emit.send(ScanUpdate::Finished {
                     root: frame.path,
@@ -337,7 +351,12 @@ fn run_scan(
                     frame.child_items += 1;
                 }
                 Ok(entries) => {
-                    emit.list(entry_metas(&entries));
+                    let metas = entry_metas(&entries);
+                    if metas.is_empty() {
+                        emit.send(ScanUpdate::DirListedEmpty { path: path.clone() });
+                    } else {
+                        emit.list(metas);
+                    }
                     let dir_idx = match (&mut writer, frame.record_index) {
                         (Some(w), Some(parent_idx)) => w.record(
                             Some(parent_idx),

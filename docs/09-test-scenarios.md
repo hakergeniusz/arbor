@@ -61,7 +61,7 @@ Ground-truth arithmetic used for verification: `du -sb` (apparent),
 | S20c | treemap active | double-click folder rect | navigates into it (breadcrumb …/l1/l2); file rect: no effect | `C-treemap-folder-dclick.png` |
 | S21 | 25 000-file tree scan | create file + delete file mid-scan | snapshot semantics: addition absent, deletion included; totals stable | `B-bigtree-after-midscan.png` |
 | S22 | slow scan running | press Escape | leaves result view to start page immediately; no cancel control exists | `B-cancel-test-after-esc.png` |
-| S23 | result view | click Refresh (↻) | re-scan; totals recomputed (8.3 kB / 2 items incl. new file) | `E-refresh-check.png` |
+| S23 | result view | click Refresh (↻) | re-scan; totals recomputed (8.3 kB / 2 items incl. new file) | `E-rescan-check.png` |
 | S24 | several scans done | start page | recents newest-first below devices | `A-startpage-with-recents.png` |
 | S25 | recents present | Main Menu → Clear Recent List | recents gone immediately, no confirmation | `A-after-clear-recents.png` |
 | S26 | start page | Tab ×N | focus cycle: row1 → row2 → Main Menu → wrap (a11y-verified) | a11y focus dump |
