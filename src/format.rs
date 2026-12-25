@@ -13,6 +13,9 @@
 
 use gtk::glib;
 
+use crate::i18n::tr;
+use crate::trf;
+
 /// Non-breaking space used by GLib between number and unit.
 pub const NBSP: &str = "\u{a0}";
 
@@ -21,12 +24,30 @@ pub fn size(bytes: u64) -> String {
     glib::format_size(bytes).to_string()
 }
 
-/// Format an item count, e.g. `28 items` / `1 item`.
-pub fn items(count: u64) -> String {
+/// Polish counting plural: 1 item, 2–4 (and x2–x4 except x12–x14) take the
+/// paucal ("2 elementy"), everything else the genitive plural
+/// ("5 elementów", "12–14 elementów").
+fn items_polish(count: u64) -> String {
+    let n10 = count % 10;
+    let n100 = count % 100;
     if count == 1 {
-        "1 item".to_string()
+        return "1 element".to_string();
+    }
+    if (2..=4).contains(&n10) && !(12..=14).contains(&n100) {
+        return format!("{count} elementy");
+    }
+    format!("{count} elementów")
+}
+
+/// Format an item count, e.g. `28 items` / `1 item` (Polish: `28 elementów`).
+pub fn items(count: u64) -> String {
+    if crate::i18n::current() == crate::i18n::Lang::Polish {
+        return items_polish(count);
+    }
+    if count == 1 {
+        tr("1 item").to_string()
     } else {
-        format!("{count} items")
+        trf!("{} items", count)
     }
 }
 
@@ -35,13 +56,13 @@ pub fn items(count: u64) -> String {
 /// "Today".
 pub fn relative_day(mtime_unix: i64, now: &glib::DateTime) -> String {
     let Ok(mtime) = glib::DateTime::from_unix_local(mtime_unix) else {
-        return "Unknown".to_string();
+        return tr("Unknown").to_string();
     };
     let days = calendar_days_between(now, &mtime); // positive → mtime in the past
     match days {
-        d if d <= 0 => "Today".to_string(),
-        1 => "1 day".to_string(),
-        d => format!("{d} days"),
+        d if d <= 0 => tr("Today").to_string(),
+        1 => tr("1 day").to_string(),
+        d => trf!("{} days", d),
     }
 }
 
@@ -84,7 +105,22 @@ mod tests {
     }
 
     #[test]
+    fn polish_plurals() {
+        assert_eq!(items_polish(1), "1 element");
+        assert_eq!(items_polish(2), "2 elementy");
+        assert_eq!(items_polish(4), "4 elementy");
+        assert_eq!(items_polish(5), "5 elementów");
+        assert_eq!(items_polish(11), "11 elementów");
+        assert_eq!(items_polish(12), "12 elementów");
+        assert_eq!(items_polish(14), "14 elementów");
+        assert_eq!(items_polish(21), "21 elementów");
+        assert_eq!(items_polish(22), "22 elementy");
+        assert_eq!(items_polish(112), "112 elementów");
+    }
+
+    #[test]
     fn item_counts() {
+        crate::i18n::set_for_tests(crate::i18n::Lang::English);
         assert_eq!(items(1), "1 item");
         assert_eq!(items(28), "28 items");
         assert_eq!(items(0), "0 items");
@@ -92,6 +128,7 @@ mod tests {
 
     #[test]
     fn relative_days() {
+        crate::i18n::set_for_tests(crate::i18n::Lang::English);
         let base = glib::DateTime::from_unix_local(0).unwrap(); // 1970-01-01 local
         assert_eq!(relative_day(0, &base), "Today");
         assert_eq!(relative_day(-86_400, &base), "1 day");

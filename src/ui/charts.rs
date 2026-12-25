@@ -34,6 +34,9 @@ use std::rc::Rc;
 use gtk::glib;
 use gtk::glib::subclass::prelude::*;
 use gtk::prelude::*;
+
+use crate::i18n::tr;
+use crate::trf;
 use gtk::cairo;
 use gtk::glib::Propagation;
 use gtk::accessible::Property as AccessibleProperty;
@@ -306,18 +309,18 @@ impl RingsChart {
                     .map(|c| format!("{} {}", c.name, crate::format::size(c.size)))
                     .collect();
                 if kids.is_empty() {
-                    format!("Rings chart, {}", crate::format::size(s.rings_root.size))
+                    trf!("Rings chart, {}", crate::format::size(s.rings_root.size))
                 } else {
-                    format!(
+                    trf!(
                         "Rings chart, total {}; top items: {}",
                         crate::format::size(s.rings_root.size),
                         kids.join(", ")
                     )
                 }
             })
-            .unwrap_or_else(|| "Rings chart".to_string());
+            .unwrap_or_else(|| tr("Rings chart").to_string());
         self.update_property(&[
-            AccessibleProperty::Label("Rings chart"),
+            AccessibleProperty::Label(tr("Rings chart")),
             AccessibleProperty::Description(&text),
         ]);
     }
@@ -642,29 +645,28 @@ impl TreemapChart {
             rects
                 .get(imp.focus_index.get())
                 .map(|r| {
-                    format!(
-                        "{}, {}, {} item{}",
+                    trf!(
+                        "{}: {} ({})",
                         r.name,
                         crate::format::size(r.size),
-                        r.child_count,
-                        if r.child_count == 1 { "" } else { "s" }
+                        crate::format::items(r.child_count as u64)
                     )
                 })
                 // Before the first draw lays out the rectangles, summarize the
                 // shown folder from the state itself.
                 .or_else(|| {
                     imp.state.borrow().as_ref().map(|s| {
-                        format!(
+                        trf!(
                             "Treemap of {}, total {}",
                             s.treemap_root.name,
                             crate::format::size(s.treemap_root.size)
                         )
                     })
                 })
-                .unwrap_or_else(|| "Treemap chart".to_string())
+                .unwrap_or_else(|| tr("Treemap chart").to_string())
         };
         self.update_property(&[
-            AccessibleProperty::Label("Treemap chart"),
+            AccessibleProperty::Label(tr("Treemap chart")),
             AccessibleProperty::Description(&text),
         ]);
     }

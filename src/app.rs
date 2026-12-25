@@ -8,6 +8,7 @@ use gtk::prelude::*;
 use gtk::gio;
 use gtk::glib;
 
+use crate::i18n::tr;
 use crate::ui::window::ArborUi;
 use crate::ui::{about, chooser, preferences, shortcuts};
 
@@ -49,10 +50,7 @@ pub fn run() -> glib::ExitCode {
                 match file.path() {
                     Some(path) if path.is_dir() => ui.open_location(&path),
                     Some(path) => {
-                        ui.toast(&format!(
-                            "“{}” is not a valid folder",
-                            path.display()
-                        ));
+                        ui.toast(&crate::trf!("“{}” is not a valid folder", path.display()));
                     }
                     None => {}
                 }
@@ -89,7 +87,7 @@ fn register_actions(app: &adw::Application, ui: &Rc<ArborUi>) {
             .activate(move |_: &adw::Application, _, _| {
                 chooser::choose_folder(
                     &ui_scan.window,
-                    "Select Folder",
+                    tr("Select Folder"),
                     ui_scan.settings.borrow().recursive_mounts,
                     |outcome| match outcome {
                         chooser::Outcome::Chosen(path, recursive) => {
@@ -106,7 +104,7 @@ fn register_actions(app: &adw::Application, ui: &Rc<ArborUi>) {
                             UI.with(|slot| {
                                 let slot = slot.borrow();
                                 if let Some(ui) = slot.as_ref() {
-                                    ui.toast(&format!("“{path}” is not a valid folder"));
+                                    ui.toast(&crate::trf!("“{}” is not a valid folder", path));
                                 }
                             });
                         }
@@ -151,13 +149,13 @@ fn register_actions(app: &adw::Application, ui: &Rc<ArborUi>) {
                 about::present(&ui_about.window);
             })
             .build(),
-        // Rescan (S23) — bypasses the scan cache and rebuilds from disk.
-        gio::ActionEntry::builder("rescan")
+        // Refresh (S23) — bypasses the scan cache and rebuilds from disk.
+        gio::ActionEntry::builder("refresh")
             .activate(|_: &adw::Application, _, _| {
                 UI.with(|slot| {
                     let slot = slot.borrow();
                     if let Some(ui) = slot.as_ref() {
-                        ui.rescan_current();
+                        ui.refresh_current();
                     }
                 });
             })
@@ -175,7 +173,7 @@ fn register_actions(app: &adw::Application, ui: &Rc<ArborUi>) {
     app.set_accels_for_action("app.preferences", &["<Ctrl>comma"]);
     app.set_accels_for_action("app.shortcuts", &["<Ctrl>question"]);
     app.set_accels_for_action("app.help", &["F1"]);
-    app.set_accels_for_action("app.rescan", &["<Ctrl>R"]);
+    app.set_accels_for_action("app.refresh", &["<Ctrl>R"]);
     app.set_accels_for_action("app.quit", &["<Ctrl>Q"]);
     // docs/08 §2: F10 opens the Main Menu; Menu key / Shift+F10 is the
     // keyboard path to the item context menu (docs/08 §4.2).
@@ -188,18 +186,18 @@ pub fn main_menu_model() -> gio::Menu {
     let menu = gio::Menu::new();
 
     let scan = gio::Menu::new();
-    scan.append(Some("Scan Folder…"), Some("app.scan-folder"));
+    scan.append(Some(tr("Scan Folder…")), Some("app.scan-folder"));
     menu.append_section(None, &scan);
 
     let recents = gio::Menu::new();
-    recents.append(Some("Clear Recent List"), Some("app.clear-recents"));
+    recents.append(Some(tr("Clear Recent List")), Some("app.clear-recents"));
     menu.append_section(None, &recents);
 
     let general = gio::Menu::new();
-    general.append(Some("Preferences"), Some("app.preferences"));
-    general.append(Some("Keyboard Shortcuts"), Some("app.shortcuts"));
-    general.append(Some("Help"), Some("app.help"));
-    general.append(Some("About Arbor"), Some("app.about"));
+    general.append(Some(tr("Preferences")), Some("app.preferences"));
+    general.append(Some(tr("Keyboard Shortcuts")), Some("app.shortcuts"));
+    general.append(Some(tr("Help")), Some("app.help"));
+    general.append(Some(tr("About Arbor")), Some("app.about"));
     menu.append_section(None, &general);
 
     menu
@@ -217,7 +215,7 @@ fn open_url(url: &str) {
             UI.with(|slot| {
                 let slot = slot.borrow();
                 if let Some(ui) = slot.as_ref() {
-                    ui.toast("Failed to open help");
+                    ui.toast(tr("Failed to open help"));
                 }
             });
             eprintln!("arbor: failed to open {url}: {err}");

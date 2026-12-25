@@ -5,12 +5,13 @@ use std::rc::Rc;
 use adw::prelude::*;
 use gtk::Align;
 
+use crate::i18n::tr;
 use crate::ui::window::{save_settings, ArborUi};
 
 /// Present the Preferences dialog over the main window.
 pub fn present(ui: &Rc<ArborUi>) {
     let prefs = adw::PreferencesDialog::new();
-    prefs.set_title("Preferences");
+    prefs.set_title(tr("Preferences"));
     prefs.set_search_enabled(false);
 
     let page = adw::PreferencesPage::new();
@@ -19,11 +20,11 @@ pub fn present(ui: &Rc<ArborUi>) {
     // treemap redraws stall the UI on multi-million-entry trees, so the
     // pane can be disabled entirely; persists in the state file).
     let chart_group = adw::PreferencesGroup::builder()
-        .title("Chart")
+        .title(tr("Chart"))
         .build();
     let show_chart = adw::SwitchRow::builder()
-        .title("Show chart")
-        .subtitle("Display the rings and treemap pane beside the item list")
+        .title(tr("Show chart"))
+        .subtitle(tr("Display the rings and treemap pane beside the item list"))
         .active(ui.settings.borrow().show_chart)
         .build();
     {
@@ -43,13 +44,13 @@ pub fn present(ui: &Rc<ArborUi>) {
 
     // Scan cache (user request): finished scans persist under the XDG cache
     // so re-opening a folder restores the previous result instantly; the
-    // rescan button refreshes it.
+    // refresh button re-scans from disk when the user wants certainty.
     let cache_group = adw::PreferencesGroup::builder()
-        .title("Scanning")
+        .title(tr("Scanning"))
         .build();
     let cache_scans = adw::SwitchRow::builder()
-        .title("Cache scan results")
-        .subtitle("Re-open recent folders instantly; the Rescan button refreshes them")
+        .title(tr("Cache scan results"))
+        .subtitle(tr("Re-open recent folders instantly; Refresh re-scans without using the cache"))
         .active(ui.settings.borrow().cache_scans)
         .build();
     {
@@ -67,8 +68,8 @@ pub fn present(ui: &Rc<ArborUi>) {
     page.add(&cache_group);
 
     let group = adw::PreferencesGroup::builder()
-        .title("Locations to Ignore")
-        .description("Ignored locations are excluded from scans.")
+        .title(tr("Locations to Ignore"))
+        .description(tr("Ignored locations are excluded from scans."))
         .build();
     page.add(&group);
     prefs.add(&page);
@@ -79,7 +80,7 @@ pub fn present(ui: &Rc<ArborUi>) {
     }
 
     // "+ Add Location" opens a folder chooser (S04).
-    let add_btn = gtk::Button::with_label("+ Add Location");
+    let add_btn = gtk::Button::with_label(tr("+ Add Location"));
     add_btn.add_css_class("flat");
     add_btn.set_hexpand(true);
     {
@@ -91,7 +92,7 @@ pub fn present(ui: &Rc<ArborUi>) {
             let group2 = group.clone();
             super::chooser::choose_folder(
                 &window,
-                "Select Location to Ignore",
+                tr("Select Location to Ignore"),
                 false,
                 move |outcome| {
                     if let super::chooser::Outcome::Chosen(path, _) = outcome {
@@ -126,7 +127,7 @@ fn ignore_row(
 
     let remove = gtk::Button::from_icon_name("user-trash-symbolic");
     remove.add_css_class("flat");
-    remove.set_tooltip_text(Some("Remove"));
+    remove.set_tooltip_text(Some(tr("Remove")));
     remove.set_valign(Align::Center);
     let ui = ui.clone();
     let group = group.clone();

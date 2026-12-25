@@ -1,6 +1,6 @@
 //! Main application window (docs/01).
 //!
-//! Owns the header bar (Back / location pill with breadcrumb / Rescan), the
+//! Owns the header bar (Back / location pill with breadcrumb / Refresh), the
 //! start-page ⇄ result-view stack, the toast overlay, and the scan pipeline:
 //! a worker thread sends incremental `ScanUpdate`s which are merged into a
 //! `DisplayNode` tree and rendered as flat list rows.
@@ -21,6 +21,8 @@ use super::result_view::ResultView;
 use super::scan_row::ScanRow;
 use super::start_page::StartPage;
 use super::{ChartMode, StartLocation};
+use crate::i18n::tr;
+use crate::trf;
 use crate::models::DisplayNode;
 use crate::scanner::{ScanHandle, ScanUpdate};
 use crate::settings::{Settings, WindowSize};
@@ -54,7 +56,7 @@ pub struct ArborUi {
     toast_overlay: adw::ToastOverlay,
     stack: gtk::Stack,
     back_btn: gtk::Button,
-    rescan_btn: gtk::Button,
+    refresh_btn: gtk::Button,
     title_start: gtk::Label,
     menu_btn: gtk::MenuButton,
     pill: gtk::Box,
@@ -74,6 +76,12 @@ struct WindowState {
     current: Option<PathBuf>,
     /// Running scan handle, if any.
     scan: Option<ScanHandle>,
+    /// Monotonically increasing operation generation. Every scan launch and
+    /// every location open bumps it; drain callbacks and deferred cache
+    /// restores carry the generation they started with and are ignored
+    /// when it no longer matches — a superseded scan can no longer inject
+    /// stale updates into the successor's tree.
+    scan_gen: u64,
     /// Measured scan tree root (None until the first DirListed arrives).
     tree: Option<DisplayNode>,
     /// Folders expanded inline in the list.
@@ -114,13 +122,34 @@ struct WindowState {
     treemap_cache: Option<(u64, PathBuf, Rc<ChartNode>)>,
 }
 
+
+/// Reset a measured directory to its own contribution (unmeasured), so a
+/// fresh listing — or proof of emptiness, via DirListedEmpty — replaces the
+/// cached children instead of stacking on top of them. Returns true when a
+/// measured node was reset.
+fn drop_stale_children(state: &mut WindowState, path: &Path) -> bool {
+    let Some(tree) = state.tree.as_mut() else { return false };
+    let Some(node) = tree.find_mut(path) else { return false };
+    if !node.is_dir || !node.measured {
+        return false;
+    }
+    node.clear_children();
+    // Reset to a fresh-scan look: own data only, unmeasured (amber) until
+    // this folder's new DirMeasured arrives — finalize_from_children would
+    // wrongly flag the partial numbers as final.
+    node.size = node.own_size;
+    node.items = 1;
+    node.measured = false;
+    true
+}
+
 impl ArborUi {
     pub fn build(app: &adw::Application) -> Rc<Self> {
         let settings = Rc::new(RefCell::new(load_settings()));
 
         let window = adw::ApplicationWindow::builder()
             .application(app)
-            .title("Devices & Locations")
+            .title(tr("Devices & Locations"))
             .icon_name(crate::app::APP_ID)
             .build();
         window.set_default_size(960, 600);
@@ -137,7 +166,7 @@ impl ArborUi {
         let header = gtk::HeaderBar::new();
 
         let back_btn = gtk::Button::from_icon_name("go-previous-symbolic");
-        back_btn.set_tooltip_text(Some("Back"));
+        back_btn.set_tooltip_text(Some(tr("Back")));
         back_btn.set_visible(false);
         header.pack_start(&back_btn);
 
@@ -145,7 +174,7 @@ impl ArborUi {
         // location pill. The stack expands across the header's center and an
         // AdwClamp caps the pill so it renders as a wide, centered field
         // (docs/01 §3, docs/10 §2) instead of hugging its text.
-        let title_start = gtk::Label::new(Some("Devices & Locations"));
+        let title_start = gtk::Label::new(Some(tr("Devices & Locations")));
         title_start.add_css_class("title");
 
         let pill = gtk::Box::new(Orientation::Horizontal, 6);
@@ -170,14 +199,14 @@ impl ArborUi {
         title_stack.add_named(&pill_clamp, Some("pill"));
         header.set_title_widget(Some(&title_stack));
 
-        let rescan_btn = gtk::Button::from_icon_name("view-refresh-symbolic");
-        rescan_btn.set_tooltip_text(Some("Rescan"));
-        rescan_btn.set_visible(false);
-        header.pack_end(&rescan_btn);
+        let refresh_btn = gtk::Button::from_icon_name("view-refresh-symbolic");
+        refresh_btn.set_tooltip_text(Some(tr("Refresh")));
+        refresh_btn.set_visible(false);
+        header.pack_end(&refresh_btn);
 
         let menu_btn = gtk::MenuButton::new();
         menu_btn.set_icon_name("open-menu-symbolic");
-        menu_btn.set_tooltip_text(Some("Main Menu"));
+        menu_btn.set_tooltip_text(Some(tr("Main Menu")));
         menu_btn.set_primary(true);
         menu_btn.set_menu_model(Some(&crate::app::main_menu_model()));
         header.pack_end(&menu_btn);
@@ -201,7 +230,7 @@ impl ArborUi {
             toast_overlay,
             stack,
             back_btn,
-            rescan_btn,
+            refresh_btn,
             title_start,
             menu_btn,
             pill,
@@ -214,6 +243,7 @@ impl ArborUi {
                 mode: ChartMode::Rings,
                 current: None,
                 scan: None,
+                scan_gen: 0,
                 tree: None,
                 expanded: HashSet::new(),
                 current_folder: PathBuf::new(),
@@ -268,11 +298,11 @@ impl ArborUi {
             self.back_btn.connect_clicked(move |_| ui.show_start());
         }
 
-        // Rescan re-scans the current location (S23) — a real rescan, not a
+        // Refresh re-scans the current location (S23) — a real scan, not a
         // cache restore.
         {
             let ui = self.clone();
-            self.rescan_btn.connect_clicked(move |_| ui.rescan_current());
+            self.refresh_btn.connect_clicked(move |_| ui.refresh_current());
         }
 
         // Chart mode toggle (per-window state, docs/02 §5).
@@ -589,11 +619,23 @@ impl ArborUi {
         let Some(sorter) = self.result_view.column_view.sorter() else { return };
         let Some(cvs) = sorter.downcast_ref::<gtk::ColumnViewSorter>() else { return };
         let Some(col) = cvs.primary_sort_column() else { return };
-        let key = match col.title().unwrap_or_default().as_str() {
-            "Folder" => SortKey::Name,
-            "Size" => SortKey::Size,
-            "Contents" => SortKey::Items,
-            "Modified" => SortKey::Modified,
+        // Match the column by position, not title: titles are translated, so
+        // the English sort keys no longer exist in the UI.
+        let columns = self.result_view.column_view.columns();
+        let mut index = None;
+        for i in 0..columns.n_items() {
+            if let Some(obj) = columns.item(i) {
+                if obj.downcast::<gtk::ColumnViewColumn>().ok() == Some(col.clone()) {
+                    index = Some(i);
+                    break;
+                }
+            }
+        }
+        let key = match index {
+            Some(0) => SortKey::Name,   // Folder
+            Some(1) => SortKey::Size,   // Size
+            Some(2) => SortKey::Items,  // Contents
+            Some(3) => SortKey::Modified, // Modified
             _ => return,
         };
         let descending = cvs.primary_sort_order() == gtk::SortType::Descending;
@@ -617,14 +659,15 @@ impl ArborUi {
     }
 
     /// Open (scan) a folder, switching to the result view (docs/03 §1).
-    /// With the scan cache enabled (user request), a previously finished
-    /// scan of this folder is restored instantly and the view stays on it —
-    /// no automatic rescan (recalculating on every open defeated the cache;
-    /// refreshing is what ↻/Ctrl+R are for). Without a cache hit the folder
-    /// is scanned from scratch.
+    /// With the scan cache enabled (user request), a cached snapshot younger
+    /// than the cache TTL is restored instantly (stale-while-revalidate): the
+    /// view shows the cached result immediately and a live scan streams in on
+    /// top of it, rewriting the cache — so the cache keeps working when
+    /// files change. Refresh (↻/Ctrl+R) is a full rescan that never touches
+    /// the cache. Without a cache hit the folder is scanned from scratch.
     pub fn open_location(self: &Rc<Self>, path: &Path) {
         if !path.is_dir() {
-            self.toast(&format!("“{}” is not a valid folder", path.display()));
+            self.toast(&trf!("“{}” is not a valid folder", path.display()));
             return;
         }
 
@@ -639,16 +682,30 @@ impl ArborUi {
         };
         match cached {
             CacheLoad::None => self.start_scan(path),
-            CacheLoad::Ready(snapshot) => self.install_cached(path, snapshot),
+            CacheLoad::Ready(snapshot) => {
+                self.install_cached(path, snapshot);
+                // Stale-while-revalidate: stream a live rescan in on top of
+                // the restored snapshot so the view converges to disk.
+                self.start_refresh_scan(path);
+            }
             CacheLoad::Pending(receiver) => {
                 // Big snapshot: decode on the worker, spinner meanwhile.
                 self.result_view.show_page("spinner");
                 self.result_view
-                    .set_scan_progress(true, Some("Loading cached scan…"));
+                    .set_scan_progress(true, Some(tr("Loading cached scan…")));
                 self.state.borrow_mut().pending_cache = Some(receiver);
+                // Generation captured when the restore was requested; a newer
+                // open/scan bumps it, which drops the stale result below.
+                let restore_gen = self.state.borrow().scan_gen;
                 let ui = self.clone();
                 let path = path.to_path_buf();
                 glib::timeout_add_local(std::time::Duration::from_millis(16), move || {
+                    if ui.state.borrow().scan_gen != restore_gen {
+                        // A newer open superseded this restore; its result
+                        // must not install over the newer view.
+                        ui.state.borrow_mut().pending_cache = None;
+                        return glib::ControlFlow::Break;
+                    }
                     let outcome = {
                         let mut state = ui.state.borrow_mut();
                         let Some(receiver) = state.pending_cache.as_mut() else {
@@ -671,7 +728,12 @@ impl ArborUi {
                         }
                     };
                     match outcome {
-                        Some(Some(snapshot)) => ui.install_cached(&path, snapshot),
+                        Some(Some(snapshot)) => {
+                            ui.install_cached(&path, snapshot);
+                            // Stale-while-revalidate, as in the synchronous
+                            // cache-hit path above.
+                            ui.start_refresh_scan(&path);
+                        }
                         _ => ui.start_scan(&path),
                     }
                     glib::ControlFlow::Break
@@ -680,20 +742,29 @@ impl ArborUi {
         }
     }
 
-    /// True re-scan of the current location (S23): bypasses the cache read
-    /// entirely and rebuilds the tree from disk.
-    pub fn rescan_current(self: &Rc<Self>) {
+    /// True re-scan of the current location (S23): never reads the cache —
+    /// the fresh tree comes straight from disk.
+    pub fn refresh_current(self: &Rc<Self>) {
         let Some(path) = self.current_location() else { return };
         self.cancel_scan();
         self.start_scan(&path);
     }
 
+    /// Background revalidation after a cache restore: identical to a fresh
+    /// scan, but the restored snapshot stays on screen and the scan merges
+    /// into it (listings drop stale children, measurements refine them),
+    /// and the finished scan rewrites the cache file. The user sees the
+    /// cached numbers immediately and the true ones as they arrive.
+    pub fn start_refresh_scan(self: &Rc<Self>, path: &Path) {
+        self.launch_scan(path, true);
+    }
+
     /// Header/state shared by every path into the result view (docs/01 §3):
-    /// Back + Rescan appear, the Main Menu button does not — the header is
+    /// Back + Refresh appear, the Main Menu button does not — the header is
     /// [‹ Back] [pill] [↻] [window controls] (docs/10 §2).
     fn prepare_result_view(self: &Rc<Self>, path: &Path) {
         self.back_btn.set_visible(true);
-        self.rescan_btn.set_visible(true);
+        self.refresh_btn.set_visible(true);
         self.menu_btn.set_visible(false);
         self.title_stack().set_visible_child_name("pill");
         self.pill_icon.set_icon_name(Some(if path.to_path_buf() == glib::home_dir() {
@@ -736,9 +807,10 @@ impl ArborUi {
 
     /// Install a restored snapshot as the displayed tree and finalize the
     /// view exactly like a completed scan (rows, charts, recents) — minus
-    /// the rescan: the cache hit is the result until the user asks for
-    /// fresh data (↻/Ctrl+R). A toast states the restore and its age so a
-    /// stale snapshot is never mistaken for a fresh scan.
+    /// the background refresh replaces it (stale-while-revalidate): the
+    /// cache hit is shown first, a live rescan merges in on top of it.
+    /// A toast states the restore and its age so a stale snapshot is never
+    /// mistaken for a fresh scan.
     fn install_cached(self: &Rc<Self>, path: &Path, snapshot: crate::cache::CachedScan) {
         let scanned_at = snapshot.scanned_at;
         {
@@ -759,10 +831,7 @@ impl ArborUi {
         self.rebuild_rows();
         self.show_chart_page();
         self.select_largest_child();
-        self.toast(&format!(
-            "Restored scan from cache ({})",
-            format_scanned_at(scanned_at)
-        ));
+        self.toast(&trf!("Restored scan from cache ({})", format_scanned_at(scanned_at)));
         // Recents parity with a completed scan (docs/03 §6) — except mount
         // roots and the home folder, as in `Finished` (no duplicate rows) —
         // deferred off the restore path like the settle housekeeping there.
@@ -782,23 +851,44 @@ impl ArborUi {
     /// Spin up the scanner and its drain loop, rebuilding the tree from
     /// scratch: the spinner page shows while the worker streams updates.
     fn start_scan(self: &Rc<Self>, path: &Path) {
-        {
+        self.launch_scan(path, false);
+    }
+
+    fn launch_scan(self: &Rc<Self>, path: &Path, merge: bool) {
+        let generation = {
             let mut state = self.state.borrow_mut();
+            // Invalidate any drain/cache-restore work from the previous
+            // operation before this one starts.
+            state.scan_gen += 1;
             state.current = Some(path.to_path_buf());
             state.current_folder = path.to_path_buf();
-            state.tree = None;
-            state.expanded.clear();
-            state.pending_autoselect = true;
             state.scan_entries = 0;
             state.scan_bytes = 0;
             // Stale projections from the previous tree are gone.
             state.rings_cache = None;
             state.treemap_cache = None;
-        }
+            if merge {
+                // Stale-while-revalidate: keep the restored snapshot (and
+                // the user's expansion/selection context) on screen; the
+                // streaming updates converge it to disk.
+                state.pending_autoselect = false;
+            } else {
+                state.tree = None;
+                state.expanded.clear();
+                state.pending_autoselect = true;
+            }
+            state.scan_gen
+        };
 
-        self.result_view.show_page("spinner");
-        self.result_view.set_scan_progress(true, Some("Scanning…"));
-        self.result_view.set_rows(&[]);
+        if merge {
+            // Keep the restored view; only the progress bar signals the
+            // background refresh.
+            self.result_view.set_scan_progress(true, Some(tr("Refreshing…")));
+        } else {
+            self.result_view.show_page("spinner");
+            self.result_view.set_scan_progress(true, Some(tr("Scanning…")));
+            self.result_view.set_rows(&[]);
+        }
 
         let ignored = self.settings.borrow().ignored.clone();
         let recursive = self.settings.borrow().recursive_mounts;
@@ -820,7 +910,46 @@ impl ArborUi {
         // idle. Repaints throttle in `repaint_rows`.
         let queue: Rc<RefCell<Option<std::sync::mpsc::Receiver<ScanUpdate>>>> =
             Rc::new(RefCell::new(Some(receiver)));
-        arm_idle(self, &queue);
+        arm_idle(self, &queue, generation);
+    }
+
+    /// Resolve `current_folder` against the scanned tree: if revalidation
+    /// removed it (e.g. the folder was deleted on disk), walk up to the
+    /// nearest surviving ancestor and refresh the navigation display.
+    fn ensure_current_folder(self: &Rc<Self>) {
+        let new_current = {
+            let state = self.state.borrow();
+            let Some(tree) = state.tree.as_ref() else { return };
+            if tree.find(&state.current_folder).is_some() {
+                return;
+            }
+            let mut node = state.current_folder.clone();
+            let mut found = None;
+            loop {
+                if !node.pop() {
+                    break; // nothing surviving; keep the previous folder
+                }
+                if tree.find(&node).is_some() {
+                    found = Some(node);
+                    break;
+                }
+            }
+            found
+        };
+        let Some(new_current) = new_current else { return };
+        {
+            let mut state = self.state.borrow_mut();
+            state.current_folder = new_current.clone();
+        }
+        let chain = self.breadcrumb_chain(&new_current);
+        self.set_breadcrumb(&chain);
+        self.window.set_title(Some(&self.display_name(&new_current)));
+        self.pill_icon.set_icon_name(Some(if new_current == glib::home_dir() {
+            "user-home-symbolic"
+        } else {
+            "folder-symbolic"
+        }));
+        self.rebuild_rows();
     }
 
     /// Navigate within the running/finished scan result (docs/02 §3).
@@ -896,27 +1025,12 @@ impl ArborUi {
                     // removes them from duplicate detection (which looks at
                     // the parent's current children), so no path set needs
                     // pruning here.
-                    let parents: HashSet<&Path> = entries
+                    let parents: Vec<&Path> = entries
                         .iter()
                         .filter_map(|e| e.path.parent())
                         .collect();
-                    let WindowState { tree, .. } = &mut *state;
-                    if let Some(tree) = tree.as_mut() {
-                        for parent in parents {
-                            if let Some(node) = tree.find_mut(parent) {
-                                if node.is_dir && node.measured {
-                                    node.clear_children();
-                                    // Reset to a fresh-scan look: own data
-                                    // only, unmeasured (amber) until this
-                                    // folder's new DirMeasured arrives -
-                                    // finalize_from_children would wrongly
-                                    // flag the partial numbers as final.
-                                    node.size = node.own_size;
-                                    node.items = 1;
-                                    node.measured = false;
-                                }
-                            }
-                        }
+                    for parent in parents {
+                        drop_stale_children(&mut state, parent);
                     }
                     // Merge entries under their own parents (shared with the
                     // protocol tests). The batch is consumed: both the names
@@ -932,6 +1046,28 @@ impl ArborUi {
                     *rows_dirty = true;
                     *tree_gen += 1;
                 }
+            }
+            ScanUpdate::DirListedEmpty { path } => {
+                let mut state = self.state.borrow_mut();
+                if state.tree.is_none() {
+                    // Empty scan root: create it so the result view can
+                    // settle on an empty (measured) result instead of a
+                    // spinner forever. DirMeasured fills in the numbers.
+                    state.tree = Some(DisplayNode::new_dir(&EntryMeta {
+                        name: self.display_name(&path),
+                        path: path.clone(),
+                        is_dir: true,
+                        error: false,
+                        own_size: 0,
+                        mtime: None,
+                    }));
+                } else {
+                    // The fresh listing found nothing here: drop the cached
+                    // children instead of leaving stale rows in place.
+                    drop_stale_children(&mut state, &path);
+                }
+                state.rows_dirty = true;
+                state.tree_gen += 1;
             }
             ScanUpdate::DirMeasured { path, size, items, error, mtime } => {
                 let mut state = self.state.borrow_mut();
@@ -955,6 +1091,7 @@ impl ArborUi {
                 // Charts become visible first so the forced repaint below
                 // projects them (the projection is skipped while hidden).
                 self.show_chart_page();
+                self.ensure_current_folder();
                 self.repaint_rows(true);
                 // Recents and the start-page rebuild (procfs/GIO mount
                 // queries, a synchronous settings write) run after the
@@ -980,11 +1117,21 @@ impl ArborUi {
             ScanUpdate::Failed { path } => {
                 self.result_view.set_scan_progress(false, None);
                 self.cancel_scan();
-                self.show_start();
-                self.toast(&format!(
-                    "“{}” is not a valid folder",
-                    path.display()
-                ));
+                if self.state.borrow().tree.is_some() {
+                    // Background refresh of a restored snapshot failed —
+                    // keep showing the cached data instead of punting to
+                    // the start page.
+                    self.toast(&trf!(
+                        "Could not refresh “{}” — showing cached data",
+                        path.display()
+                    ));
+                } else {
+                    self.show_start();
+                    self.toast(&trf!(
+                        "“{}” is not a valid folder",
+                        path.display()
+                    ));
+                }
             }
             ScanUpdate::Cancelled => {
                 // The view is already gone; nothing to render.
@@ -1020,8 +1167,19 @@ impl ArborUi {
                 .unwrap_or_else(|_| glib::DateTime::from_unix_local(0).unwrap());
             build_rows(current, &state.expanded, state.sort, &now)
         };
-        self.result_view.set_rows(&rows);
+        self.set_rows_preserving_selection(rows);
         self.update_charts();
+    }
+
+    /// Set rows without dropping the user's selection: `set_rows` clears it,
+    /// so the selected path is captured first and re-selected afterwards
+    /// when it still exists in the rebuilt rows.
+    fn set_rows_preserving_selection(&self, rows: Vec<ScanRow>) {
+        let selected = self.result_view.selected_row().map(|r| r.path().to_string());
+        self.result_view.set_rows(&rows);
+        if let Some(path) = selected {
+            self.result_view.select_row_by_path(&std::path::Path::new(&path));
+        }
     }
 
     /// Throttled repaint while a scan streams in (docs/03 §5 progressive
@@ -1054,7 +1212,7 @@ impl ArborUi {
                     .unwrap_or_else(|_| glib::DateTime::from_unix_local(0).unwrap());
                 build_rows(current, &state.expanded, state.sort, &now)
             };
-            self.result_view.set_rows(&rows);
+            self.set_rows_preserving_selection(rows);
             {
                 let mut state = self.state.borrow_mut();
                 state.rows_dirty = false;
@@ -1064,9 +1222,9 @@ impl ArborUi {
             // worker streams updates.
             if self.state.borrow().scan.is_some() {
                 let state = self.state.borrow();
-                let text = format!(
-                    "{} items · {} scanned",
-                    state.scan_entries,
+                let text = trf!(
+                    "{} · {} scanned",
+                    crate::format::items(state.scan_entries),
                     crate::format::size(state.scan_bytes)
                 );
                 self.result_view.set_scan_progress(true, Some(&text));
@@ -1214,16 +1372,20 @@ impl ArborUi {
         self.result_view.set_rows(&[]);
         *self.item_popover.borrow_mut() = None;
         self.back_btn.set_visible(false);
-        self.rescan_btn.set_visible(false);
+        self.refresh_btn.set_visible(false);
         // The Main Menu lives on the start-page header (docs/01 §1).
         self.menu_btn.set_visible(true);
         self.title_stack().set_visible_child_name("title");
         self.stack.set_visible_child_name("start");
-        self.window.set_title(Some("Devices & Locations"));
+        self.window.set_title(Some(tr("Devices & Locations")));
     }
 
     fn cancel_scan(&self) {
-        self.state.borrow_mut().scan = None; // Drop cancels + joins the worker.
+        let mut state = self.state.borrow_mut();
+        // Invalidate the running scan's drain callbacks; a new scan (or an
+        // explicit cancel) must not see its stale updates.
+        state.scan_gen += 1;
+        state.scan = None; // Drop cancels + joins the worker.
     }
 
     /// The location currently shown in the result view, if any.
@@ -1241,7 +1403,7 @@ impl ArborUi {
     /// Human display name of a location (docs/02 §8).
     pub fn display_name(&self, path: &Path) -> String {
         if path.to_path_buf() == glib::home_dir() {
-            return "Home Folder".to_string();
+            return tr("Home Folder").to_string();
         }
         for mount in crate::mounts::list_mounts() {
             if mount.root == path {
@@ -1302,9 +1464,9 @@ impl ArborUi {
         }
         let menu = gio::Menu::new();
         for (label, action) in [
-            ("Open Externally", "win.open-externally"),
-            ("Copy Path to Clipboard", "win.copy-path"),
-            ("Move to Trash", "win.trash-item"),
+            (tr("Open Externally"), "win.open-externally"),
+            (tr("Copy Path to Clipboard"), "win.copy-path"),
+            (tr("Move to Trash"), "win.trash-item"),
         ] {
             let item = gio::MenuItem::new(Some(label), None);
             item.set_action_and_target_value(Some(action), Some(&path.to_variant()));
@@ -1340,7 +1502,7 @@ impl ArborUi {
             .await
             .is_err()
             {
-                ui.toast("Failed to open file");
+                ui.toast(tr("Failed to open file"));
             }
         });
     }
@@ -1350,7 +1512,7 @@ impl ArborUi {
     fn copy_path(&self, path: &str) {
         if let Some(display) = gtk::gdk::Display::default() {
             display.clipboard().set_text(path);
-            self.toast("Copied to clipboard");
+            self.toast(tr("Copied to clipboard"));
         }
     }
 
@@ -1372,11 +1534,19 @@ impl ArborUi {
         let is_dir = std::fs::metadata(path).map(|m| m.is_dir()).unwrap_or(false);
         let record = crate::trash::undo_record(path);
         if let Err(err) = crate::trash::trash(path) {
-            let kind = if is_dir { "folder" } else { "file" };
-            self.toast(&format!("Failed to move {} to Trash", kind));
+            self.toast(if is_dir {
+                tr("Failed to move folder to Trash")
+            } else {
+                tr("Failed to move file to Trash")
+            });
             eprintln!("arbor: trash failed for {}: {err}", path.display());
             return;
         }
+        // Cancel any in-flight scan before removing the row: a listing
+        // captured before the move would otherwise re-add it after the
+        // optimistic detach, and the streaming writer could retain the
+        // pre-move observation for the next open.
+        self.cancel_scan();
         {
             let mut state = self.state.borrow_mut();
             if let Some(tree) = state.tree.as_mut() {
@@ -1386,12 +1556,12 @@ impl ArborUi {
             state.undo = Some(record);
         }
         // R8: row removed and totals recomputed immediately (optimistic —
-        // exact figures return with the next rescan).
+        // exact figures return with the next refresh).
         self.rebuild_rows();
-        let toast = adw::Toast::new("Moved to Trash");
+        let toast = adw::Toast::new(tr("Moved to Trash"));
         toast.set_timeout(5);
         toast.set_priority(adw::ToastPriority::High);
-        toast.set_button_label(Some("Undo"));
+        toast.set_button_label(Some(tr("Undo")));
         toast.set_action_name(Some("win.undo-trash"));
         self.toast_overlay.add_toast(toast);
     }
@@ -1407,7 +1577,7 @@ impl ArborUi {
         match result {
             Ok(()) => {
                 self.state.borrow_mut().undo = None; // one-shot
-                self.toast("Restored from Trash");
+                self.toast(tr("Restored from Trash"));
                 // Re-measure so the restored item is shown (the displayed
                 // totals were optimistic after the trash operation).
                 if let Some(current) = self.current_location() {
@@ -1415,7 +1585,7 @@ impl ArborUi {
                 }
             }
             Err(reason) => {
-                self.toast(&format!("Failed to restore from Trash: {reason}"));
+                self.toast(&trf!("Failed to restore from Trash: {}", reason));
             }
         }
     }
@@ -1456,7 +1626,7 @@ use crate::models::EntryMeta;
 /// today's scans, full date+time otherwise.
 fn format_scanned_at(secs: u64) -> String {
     let Ok(dt) = glib::DateTime::from_unix_local(secs as i64) else {
-        return "unknown time".into();
+        return tr("unknown time").into();
     };
     let now = glib::DateTime::now_local().unwrap_or_else(|_| dt.clone());
     let today = dt.year() == now.year()
@@ -1464,7 +1634,7 @@ fn format_scanned_at(secs: u64) -> String {
         && dt.day_of_month() == now.day_of_month();
     dt.format(if today { "%H:%M" } else { "%Y-%m-%d %H:%M" })
         .map(|s| s.to_string())
-        .unwrap_or_else(|_| "unknown time".into())
+        .unwrap_or_else(|_| tr("unknown time").into())
 }
 
 /// What the drain tick wants next from the scheduler.
@@ -1480,7 +1650,15 @@ enum DrainFlow {
 type ScanQueue = Rc<RefCell<Option<std::sync::mpsc::Receiver<ScanUpdate>>>>;
 
 /// Process scan updates for up to `DRAIN_BUDGET_MS` of wall time.
-fn drain_tick(ui: &Rc<ArborUi>, queue: &ScanQueue) -> DrainFlow {
+///
+/// `gen` is the operation generation the drain belongs to; if a newer scan
+/// or location open superseded it, the queue is dropped unprocessed —
+/// superseded updates must not touch the current tree.
+fn drain_tick(ui: &Rc<ArborUi>, queue: &ScanQueue, generation: u64) -> DrainFlow {
+    if ui.state.borrow().scan_gen != generation {
+        *queue.borrow_mut() = None;
+        return DrainFlow::Done;
+    }
     const DRAIN_BUDGET_MS: u64 = 10;
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(DRAIN_BUDGET_MS);
     loop {
@@ -1505,6 +1683,12 @@ fn drain_tick(ui: &Rc<ArborUi>, queue: &ScanQueue) -> DrainFlow {
                 }
             }
         };
+        // A newer operation may have started while we were parked in
+        // try_recv; never apply superseded updates.
+        if ui.state.borrow().scan_gen != generation {
+            *queue.borrow_mut() = None;
+            return DrainFlow::Done;
+        }
         let terminal = matches!(
             update,
             ScanUpdate::Finished { .. }
@@ -1526,12 +1710,12 @@ fn drain_tick(ui: &Rc<ArborUi>, queue: &ScanQueue) -> DrainFlow {
 
 /// Run the drain on the idle source (runs after input/redraw each
 /// iteration — full spare duty cycle without starving the frame clock).
-fn arm_idle(ui: &Rc<ArborUi>, queue: &ScanQueue) {
+fn arm_idle(ui: &Rc<ArborUi>, queue: &ScanQueue, generation: u64) {
     let (ui, queue) = (ui.clone(), queue.clone());
-    glib::idle_add_local(move || match drain_tick(&ui, &queue) {
+    glib::idle_add_local(move || match drain_tick(&ui, &queue, generation) {
         DrainFlow::Stay => glib::ControlFlow::Continue,
         DrainFlow::Poll => {
-            arm_poll(&ui, &queue);
+            arm_poll(&ui, &queue, generation);
             glib::ControlFlow::Break // Break removes the idle source
         }
         DrainFlow::Done => glib::ControlFlow::Break,
@@ -1540,12 +1724,12 @@ fn arm_idle(ui: &Rc<ArborUi>, queue: &ScanQueue) {
 
 /// Queue is empty: poll every 16 ms until work reappears, then hand back
 /// to the idle pump. Costs nothing while nothing arrives.
-fn arm_poll(ui: &Rc<ArborUi>, queue: &ScanQueue) {
+fn arm_poll(ui: &Rc<ArborUi>, queue: &ScanQueue, generation: u64) {
     let (ui, queue) = (ui.clone(), queue.clone());
     glib::timeout_add_local(std::time::Duration::from_millis(16), move || {
-        match drain_tick(&ui, &queue) {
+        match drain_tick(&ui, &queue, generation) {
             DrainFlow::Stay => {
-                arm_idle(&ui, &queue);
+                arm_idle(&ui, &queue, generation);
                 glib::ControlFlow::Break // Break removes the poll source
             }
             DrainFlow::Poll => glib::ControlFlow::Continue,
@@ -1639,7 +1823,7 @@ fn fill_row(
     row.set_modified_str(
         node.mtime
             .map(|m| crate::format::relative_day(m, now))
-            .unwrap_or_else(|| "Unknown".to_string())
+            .unwrap_or_else(|| tr("Unknown").to_string())
             .as_str(),
     );
     row.set_percent(node.size as f64 / total as f64);

@@ -4,6 +4,7 @@
 pub mod app;
 pub mod cache;
 pub mod format;
+pub mod i18n;
 pub mod models;
 pub mod mounts;
 pub mod scanner;

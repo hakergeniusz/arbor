@@ -13,6 +13,8 @@ use adw::prelude::*;
 
 use super::StartLocation;
 use crate::mounts::{self, MountInfo};
+use crate::i18n::tr;
+use crate::trf;
 use crate::settings::Settings;
 
 pub struct StartPage {
@@ -41,7 +43,7 @@ impl StartPage {
             .child(&clamp)
             .build();
 
-        let heading = gtk::Label::new(Some("This Device"));
+        let heading = gtk::Label::new(Some(tr("This Device")));
         heading.set_halign(Align::Start);
         heading.add_css_class("title-4");
         heading.set_margin_bottom(12);
@@ -98,7 +100,7 @@ impl StartPage {
         locations.push(StartLocation::Home);
         self.list.append(&location_row(
             "user-home-symbolic",
-            "Home Folder",
+            tr("Home Folder"),
             &home_dir_string(),
         ));
 
@@ -185,15 +187,9 @@ fn mount_row(mount: &MountInfo) -> gtk::ListBoxRow {
 
     let space = gtk::Box::new(Orientation::Vertical, 0);
     space.set_valign(Align::Center);
-    let avail = gtk::Label::new(Some(&format!(
-        "{} Available",
-        crate::format::size(mount.available)
-    )));
+    let avail = gtk::Label::new(Some(&trf!("{} Available", crate::format::size(mount.available))));
     avail.set_halign(Align::End);
-    let total = gtk::Label::new(Some(&format!(
-        "{} Total",
-        crate::format::size(mount.total)
-    )));
+    let total = gtk::Label::new(Some(&trf!("{} Total", crate::format::size(mount.total))));
     total.set_halign(Align::End);
     total.add_css_class("dim-label");
     total.add_css_class("caption");

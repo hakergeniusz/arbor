@@ -17,7 +17,7 @@ The application registers on the accessibility bus as application
   containing `image`, `label "<name>"`, `label "<path>"`,
   `label "<availability>"` and a `level bar` (device usage).
 - Header: `toggle button "Main Menu"`, `button "Minimize" | "Maximize" |
-  "Close"`, `label` for the title, Back/Rescan buttons in result views.
+  "Close"`, `label` for the title, Back/Refresh buttons in result views.
 - Result view: the list is exposed as a `table` with `table row`s; each row
   is fully readable as text, e.g.
   `table row "  0.92% docs 1.1 MB 5 items Today"` — the **complete row
@@ -49,7 +49,7 @@ segments with name+size to close the screen-reader gap observed here.
 | Ctrl+? | Show Keyboard Shortcuts |
 | Ctrl+, | Show Preferences |
 | Ctrl+O | Scan Folder |
-| Ctrl+R | Rescan Current Location |
+| Ctrl+R | Refresh Current Location |
 | Escape | Close menu/dialog; **navigate back** from a result view (incl. abandoning a running scan view) |
 | Tab | focus traversal (see `02` §1/§4) |
 | ↑ / ↓ | move list selection without activating |

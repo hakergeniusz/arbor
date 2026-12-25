@@ -54,7 +54,7 @@ src/
    progressively fills the list from the partial snapshot (docs/03).
 2. **Snapshot semantics**: the finished scan hands over one immutable
    `DisplayNode` tree; mid-scan filesystem changes are not reflected until
-   rescan (S14). Hidden files are included, symlinks are excluded and
+   refresh (S14). Hidden files are included, symlinks are excluded and
    cycle-safe, permission errors become per-node error rows.
 3. **Rendering**: the result view flattens the tree to `ScanRow`s
    (`build_rows`), expanding folders in place (location row pinned first),

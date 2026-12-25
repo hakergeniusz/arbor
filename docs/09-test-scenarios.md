@@ -49,7 +49,7 @@ Ground-truth arithmetic used for verification: `du -sb` (apparent),
 | S13c | no handler available | context menu → Open Externally | toast “Failed to open file” (role=alert, ✕, ~3–4 s) | `D-failed-to-open-infobar2.png` |
 | S13d | result view | Copy Path to Clipboard; paste in chooser entry | clipboard = absolute path of item; no toast | `D-clipboard-pasted.png` |
 | S14 | fixture-trash scan | context menu → Move to Trash (folder `trash-target`, then file) | **no confirmation**; row disappears; XDG trashinfo written; no success feedback | `E-trash-menu.png`, `E-after-trash-settled.png` |
-| S14b | after S14 | observe pinned row | totals stale (78.0 kB / 5 items) until rescan | `E-after-trash-settled.png` |
+| S14b | after S14 | observe pinned row | totals stale (78.0 kB / 5 items) until refresh | `E-after-trash-settled.png` |
 | S15 | Trash made read-only (chmod 500) | Move to Trash | toast “Failed to trash file”; item untouched; no permanent deletion | `E-trash-fail-toast2.png` |
 | S16 | `fixture-basic / docs` view | click breadcrumb segment `fixture-basic` | navigates back to fixture-basic root | `C-back-via-breadcrumb.png` |
 | S16b | rings view | hover / click ring segment | hover brightens; click (3 radii) and double-click: no effect | `C-ring-click-dir.png` |
@@ -61,7 +61,7 @@ Ground-truth arithmetic used for verification: `du -sb` (apparent),
 | S20c | treemap active | double-click folder rect | navigates into it (breadcrumb …/l1/l2); file rect: no effect | `C-treemap-folder-dclick.png` |
 | S21 | 25 000-file tree scan | create file + delete file mid-scan | snapshot semantics: addition absent, deletion included; totals stable | `B-bigtree-after-midscan.png` |
 | S22 | slow scan running | press Escape | leaves result view to start page immediately; no cancel control exists | `B-cancel-test-after-esc.png` |
-| S23 | result view | click Rescan (↻) | re-scan; totals recomputed (8.3 kB / 2 items incl. new file) | `E-rescan-check.png` |
+| S23 | result view | click Refresh (↻) | re-scan; totals recomputed (8.3 kB / 2 items incl. new file) | `E-rescan-check.png` |
 | S24 | several scans done | start page | recents newest-first below devices | `A-startpage-with-recents.png` |
 | S25 | recents present | Main Menu → Clear Recent List | recents gone immediately, no confirmation | `A-after-clear-recents.png` |
 | S26 | start page | Tab ×N | focus cycle: row1 → row2 → Main Menu → wrap (a11y-verified) | a11y focus dump |

@@ -12,8 +12,23 @@ All items are **Observed** unless labeled otherwise. Scenario references
 3. **Command line** — `baobab <folder>`: if the app is not running it starts
    scanning `<folder>`; if it is running, the existing window navigates to
    and scans `<folder>` (single-instance behavior). (S06)
-4. **Rescan** — the header button (↻) and Ctrl+R re-scan the current
-   location. (S23)
+4. **Refresh** — the header button (↻) and Ctrl+R re-scan the current
+   location, always bypassing the on-disk scan cache. (S23)
+
+**Arbor's on-disk scan cache.** Finished scans are cached under
+`$XDG_CACHE_HOME/arbor/scans/` (fallback: `$HOME/.cache/arbor/scans/`) and
+reused on the next open. A cache snapshot expires after **12 hours** (measured
+from scan completion): older snapshots are ignored, and an expired file is
+deleted — deletion is best effort and happens on a later access or cache
+prune, errors are ignored, and a snapshot that cannot be deleted may remain
+on disk. Opening a folder with a valid cached snapshot shows it instantly
+(stale-while-revalidate): a live scan immediately streams in on top of the
+cached tree, rows and charts converge to the on-disk state (a folder that
+became empty is cleared via an authoritative empty listing), and the
+refreshed scan republishes the cache atomically (rename). Publication is
+best effort — if it fails (log line only), the previous snapshot remains
+usable and the fresh scan result is still shown. The Refresh button and
+Ctrl+R always perform a full fresh scan and never read the cache.
 
 ### The “Select Folder” chooser (Observed)
 
@@ -64,7 +79,7 @@ see §5.
   created while a scan was running did **not** appear in the results
   (a 25 004-item scan stayed at 25 004 items with the mid-scan file absent);
   a file deleted mid-scan was still included if it had already been read.
-  Changes require a **Rescan**. (S21, `screenshots/B-bigtree-after-midscan.png`)
+  Changes require a **Refresh**. (S21, `screenshots/B-bigtree-after-midscan.png`)
 - **Hidden files are included**: dot-prefixed files and folders appear as
   rows and are counted in totals and item counts (`.hidden-file`,
   `.hidden-dir` observed with correct values). No “show hidden” toggle
@@ -119,7 +134,7 @@ and never enter the recents list.
 ## 7. Not observed
 
 - Scanning network locations or trash:///-style URIs — **Unknown**.
-- Behavior when the scanned tree is modified during rescan — same snapshot
+- Behavior when the scanned tree is modified during refresh — same snapshot
   semantics assumed; not separately re-verified.
 - The practical effect of the “Recursively analyze mount points” checkbox
   (see §1) — **Unknown**.

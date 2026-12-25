@@ -14,6 +14,8 @@ use std::path::PathBuf;
 use gtk::prelude::*;
 use gtk::{glib, Align, Orientation};
 
+use crate::i18n::tr;
+
 /// What the chooser reported back to the caller.
 pub enum Outcome {
     /// A valid folder plus the checkbox state at confirmation time.
@@ -74,7 +76,7 @@ pub fn choose_folder(
     bottom.set_margin_end(12);
     content.append(&bottom);
 
-    let check = gtk::CheckButton::with_label("Recursively analyze mount points");
+    let check = gtk::CheckButton::with_label(tr("Recursively analyze mount points"));
     check.set_active(recursive);
     check.set_valign(Align::Center);
     bottom.append(&check);
@@ -85,11 +87,11 @@ pub fn choose_folder(
         spacer
     });
 
-    let cancel = gtk::Button::with_label("Cancel");
+    let cancel = gtk::Button::with_label(tr("Cancel"));
     cancel.set_valign(Align::Center);
     bottom.append(&cancel);
 
-    let open = gtk::Button::with_label("Open");
+    let open = gtk::Button::with_label(tr("Open"));
     open.add_css_class("suggested-action");
     open.set_valign(Align::Center);
     bottom.append(&open);

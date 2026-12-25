@@ -19,7 +19,7 @@ The observed application (Baobab 50.0):
   (verified on a test folder `trash-target` and a test file
   `top-level-note-999B.txt`);
 - gives **no success feedback**;
-- leaves the location totals **stale** until a manual rescan;
+- leaves the location totals **stale** until a manual refresh;
 - on failure (Trash made read-only) shows a **“Failed to trash file”** toast
   and leaves the item in place — it does **not** fall back to permanent
   deletion (verified);
@@ -75,7 +75,7 @@ permissions (no `pkexec`, `sudo`, admin portals) for trashing.
 **R8 — Fresh state after the operation.** After a successful move, Arbor
 MUST remove the item’s row and update the location’s displayed totals
 immediately (no stale totals), or — if re-measurement would be slow — update
-totals optimistically and reconcile on the next rescan, and say which it
+totals optimistically and reconcile on the next refresh, and say which it
 does.
 
 **R9 — Files too.** The task mandate is folders; Arbor applies the same

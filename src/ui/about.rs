@@ -2,6 +2,8 @@
 
 use adw::prelude::*;
 
+use crate::i18n::tr;
+
 /// Present the Arbor about dialog over `parent`.
 ///
 /// libadwaita's about dialog implements the version-badge click → copy +
@@ -18,6 +20,9 @@ pub fn present(parent: &impl gtk::prelude::IsA<gtk::Widget>) {
         .build();
     // The spec's About carries a Credits sub-page (docs/01 §8); libadwaita
     // only shows the row when a credit section exists.
-    about.add_credit_section(Some("Implementation"), &["Team B — independent clean-room implementation"]);
+    about.add_credit_section(
+        Some(tr("Implementation")),
+        &[tr("Team B — independent clean-room implementation")],
+    );
     about.present(Some(parent));
 }
