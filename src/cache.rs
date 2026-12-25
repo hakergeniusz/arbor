@@ -1,10 +1,13 @@
 //! On-disk scan cache (user request: "add caching").
 //!
 //! A finished scan is persisted under `$XDG_CACHE_HOME/arbor/scans/` so
-//! re-opening the same folder restores the previous result instantly — no
-//! automatic rescan (a restore that recalculates defeats the cache); the
-//! rescan button / Ctrl+R refresh it for real (docs/03's snapshot semantics
-//! are untouched — a cached snapshot is simply an older one).
+//! re-opening the same folder restores the previous result instantly; the
+//! UI then revalidates in the background (stale-while-revalidate): the
+//! snapshot paints first, a live scan streams in on top of it and rewrites
+//! the cache — so the cache keeps working when files change. A cached
+//! snapshot older than [`CACHE_TTL_SECS`] is treated as missing (the fresh
+//! scan is the only source then); the Refresh action (toolbar button /
+//! Ctrl+R) always scans from disk and never reads the cache.
 //!
 //! Format: a flat pre-order stream of records instead of a nested tree, so
 //! the scanner worker can append one record per entry *as it lstats it* —
@@ -34,6 +37,9 @@ use std::path::{Path, PathBuf};
 use crate::models::DisplayNode;
 
 const MAGIC: &[u8; 9] = b"ARBCACHE2";
+/// A snapshot older than this is ignored (full scan, snapshot replaced on
+/// completion). Keeps the instant-restore path from serving day-old data.
+pub const CACHE_TTL_SECS: u64 = 12 * 3600;
 /// Upper bound on cached files kept per user (largest scans win nothing by
 /// eviction order — oldest files are pruned after a successful write).
 const MAX_FILES: usize = 4;
@@ -234,13 +240,22 @@ fn prune_old_cache_files(keep: &Path) {
     let Some(dir) = keep.parent() else { return };
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     let now = std::time::SystemTime::now();
+    let ttl = std::time::Duration::from_secs(CACHE_TTL_SECS);
     let mut files: Vec<(std::time::SystemTime, u64, PathBuf)> = Vec::new();
     for e in entries.flatten() {
         let path = e.path();
         let Ok(meta) = e.metadata() else { continue };
         let Ok(modified) = meta.modified() else { continue };
         match path.extension().and_then(|x| x.to_str()) {
-            Some("tree") => files.push((modified, meta.len(), path)),
+            Some("tree") => {
+                // Expired snapshots are dead weight; fs mtime ≈ when the
+                // snapshot was written (i.e. its `scanned_at`).
+                if now.duration_since(modified).is_ok_and(|age| age > ttl) {
+                    let _ = std::fs::remove_file(&path);
+                    continue;
+                }
+                files.push((modified, meta.len(), path));
+            }
             Some("tmp")
                 if now.duration_since(modified).is_ok_and(|age| age > TMP_MAX_AGE) =>
             {
@@ -268,10 +283,22 @@ pub struct SnapshotInfo {
     pub scanned_at: u64,
 }
 
-/// Read just the cache header for `root`.
+/// True when a snapshot stamped `scanned_at` (unix seconds) is past the TTL.
+fn is_expired(scanned_at: u64) -> bool {
+    now_secs().saturating_sub(scanned_at) > CACHE_TTL_SECS
+}
+
+/// Best-effort removal of an expired snapshot (errors are ignored — the
+/// file is useless anyway and prune will get it eventually).
+fn remove_expired(path: &Path) {
+    let _ = std::fs::remove_file(path);
+}
+
+/// Read just the cache header for `root`. An expired snapshot counts as
+/// absent: the caller falls back to a normal scan.
 pub fn peek(root: &Path) -> Option<SnapshotInfo> {
     let path = cache_path(root)?;
-    let file = std::fs::File::open(path).ok()?;
+    let file = std::fs::File::open(&path).ok()?;
     let mut r = BufReader::new(file);
     let mut magic = [0u8; 9];
     r.read_exact(&mut magic).ok()?;
@@ -291,6 +318,10 @@ pub fn peek(root: &Path) -> Option<SnapshotInfo> {
     if root_path.as_path() != root {
         return None;
     }
+    if is_expired(scanned_at) {
+        remove_expired(&path);
+        return None;
+    }
     Some(SnapshotInfo {
         node_count,
         scanned_at,
@@ -305,6 +336,7 @@ pub fn load(root: &Path) -> Option<CachedScan> {
 
 /// [`load`] under an explicit cache base (tests redirect the location
 /// without mutating the process environment).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn load_in(base: &Path, root: &Path) -> Option<CachedScan> {
     load_at(&cache_file_for(base, root), root)
 }
@@ -329,6 +361,10 @@ fn load_at(path: &Path, root: &Path) -> Option<CachedScan> {
     r.read_exact(&mut root_buf).ok()?;
     let root_path = PathBuf::from(String::from_utf8(root_buf).ok()?);
     if root_path.as_path() != root || node_count == 0 {
+        return None;
+    }
+    if is_expired(scanned_at) {
+        remove_expired(path);
         return None;
     }
 
@@ -559,6 +595,35 @@ mod tests {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, b"NOTACACHE!!!!!!!!").unwrap();
         assert!(load_in(&fx.base, &fx.root).is_none());
+    }
+
+    /// A snapshot older than CACHE_TTL_SECS is rejected and unlinked; a
+    /// fresh one still loads.
+    #[test]
+    fn expired_snapshot_is_rejected_and_removed() {
+        let fx = Fixture::new("ttl");
+        let mut writer = Writer::create_in(&fx.base, &fx.root, 1000).expect("writer");
+        writer
+            .record(None, "ttl-root", true, false, 4096, Some(1000))
+            .expect("root record");
+        writer.finish();
+        let path = cache_file_for(&fx.base, &fx.root);
+        // Fresh snapshot loads.
+        assert!(load_in(&fx.base, &fx.root).is_some());
+        // Rewind scanned_at (offset: magic 9 + count 4 + root mtime 8 = 21)
+        // thirteen hours into the past — past the 12 h TTL.
+        let stale = now_secs().saturating_sub(CACHE_TTL_SECS + 3600);
+        {
+            use std::io::{Seek, SeekFrom, Write};
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .unwrap();
+            f.seek(SeekFrom::Start(21)).unwrap();
+            f.write_all(&stale.to_le_bytes()).unwrap();
+        }
+        assert!(load_in(&fx.base, &fx.root).is_none(), "expired snapshot ignored");
+        assert!(!path.exists(), "expired snapshot removed");
     }
 
     /// A Writer dropped without finish() (cancelled or failed scan) must

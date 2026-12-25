@@ -1,6 +1,6 @@
 //! Main application window (docs/01).
 //!
-//! Owns the header bar (Back / location pill with breadcrumb / Rescan), the
+//! Owns the header bar (Back / location pill with breadcrumb / Refresh), the
 //! start-page ⇄ result-view stack, the toast overlay, and the scan pipeline:
 //! a worker thread sends incremental `ScanUpdate`s which are merged into a
 //! `DisplayNode` tree and rendered as flat list rows.
@@ -21,6 +21,8 @@ use super::result_view::ResultView;
 use super::scan_row::ScanRow;
 use super::start_page::StartPage;
 use super::{ChartMode, StartLocation};
+use crate::i18n::tr;
+use crate::trf;
 use crate::models::DisplayNode;
 use crate::scanner::{ScanHandle, ScanUpdate};
 use crate::settings::{Settings, WindowSize};
@@ -54,7 +56,7 @@ pub struct ArborUi {
     toast_overlay: adw::ToastOverlay,
     stack: gtk::Stack,
     back_btn: gtk::Button,
-    rescan_btn: gtk::Button,
+    refresh_btn: gtk::Button,
     title_start: gtk::Label,
     menu_btn: gtk::MenuButton,
     pill: gtk::Box,
@@ -120,7 +122,7 @@ impl ArborUi {
 
         let window = adw::ApplicationWindow::builder()
             .application(app)
-            .title("Devices & Locations")
+            .title(tr("Devices & Locations"))
             .icon_name(crate::app::APP_ID)
             .build();
         window.set_default_size(960, 600);
@@ -137,7 +139,7 @@ impl ArborUi {
         let header = gtk::HeaderBar::new();
 
         let back_btn = gtk::Button::from_icon_name("go-previous-symbolic");
-        back_btn.set_tooltip_text(Some("Back"));
+        back_btn.set_tooltip_text(Some(tr("Back")));
         back_btn.set_visible(false);
         header.pack_start(&back_btn);
 
@@ -145,7 +147,7 @@ impl ArborUi {
         // location pill. The stack expands across the header's center and an
         // AdwClamp caps the pill so it renders as a wide, centered field
         // (docs/01 §3, docs/10 §2) instead of hugging its text.
-        let title_start = gtk::Label::new(Some("Devices & Locations"));
+        let title_start = gtk::Label::new(Some(tr("Devices & Locations")));
         title_start.add_css_class("title");
 
         let pill = gtk::Box::new(Orientation::Horizontal, 6);
@@ -170,14 +172,14 @@ impl ArborUi {
         title_stack.add_named(&pill_clamp, Some("pill"));
         header.set_title_widget(Some(&title_stack));
 
-        let rescan_btn = gtk::Button::from_icon_name("view-refresh-symbolic");
-        rescan_btn.set_tooltip_text(Some("Rescan"));
-        rescan_btn.set_visible(false);
-        header.pack_end(&rescan_btn);
+        let refresh_btn = gtk::Button::from_icon_name("view-refresh-symbolic");
+        refresh_btn.set_tooltip_text(Some(tr("Refresh")));
+        refresh_btn.set_visible(false);
+        header.pack_end(&refresh_btn);
 
         let menu_btn = gtk::MenuButton::new();
         menu_btn.set_icon_name("open-menu-symbolic");
-        menu_btn.set_tooltip_text(Some("Main Menu"));
+        menu_btn.set_tooltip_text(Some(tr("Main Menu")));
         menu_btn.set_primary(true);
         menu_btn.set_menu_model(Some(&crate::app::main_menu_model()));
         header.pack_end(&menu_btn);
@@ -201,7 +203,7 @@ impl ArborUi {
             toast_overlay,
             stack,
             back_btn,
-            rescan_btn,
+            refresh_btn,
             title_start,
             menu_btn,
             pill,
@@ -268,11 +270,11 @@ impl ArborUi {
             self.back_btn.connect_clicked(move |_| ui.show_start());
         }
 
-        // Rescan re-scans the current location (S23) — a real rescan, not a
+        // Refresh re-scans the current location (S23) — a real scan, not a
         // cache restore.
         {
             let ui = self.clone();
-            self.rescan_btn.connect_clicked(move |_| ui.rescan_current());
+            self.refresh_btn.connect_clicked(move |_| ui.refresh_current());
         }
 
         // Chart mode toggle (per-window state, docs/02 §5).
@@ -589,11 +591,23 @@ impl ArborUi {
         let Some(sorter) = self.result_view.column_view.sorter() else { return };
         let Some(cvs) = sorter.downcast_ref::<gtk::ColumnViewSorter>() else { return };
         let Some(col) = cvs.primary_sort_column() else { return };
-        let key = match col.title().unwrap_or_default().as_str() {
-            "Folder" => SortKey::Name,
-            "Size" => SortKey::Size,
-            "Contents" => SortKey::Items,
-            "Modified" => SortKey::Modified,
+        // Match the column by position, not title: titles are translated, so
+        // the English sort keys no longer exist in the UI.
+        let columns = self.result_view.column_view.columns();
+        let mut index = None;
+        for i in 0..columns.n_items() {
+            if let Some(obj) = columns.item(i) {
+                if obj.downcast::<gtk::ColumnViewColumn>().ok() == Some(col.clone()) {
+                    index = Some(i);
+                    break;
+                }
+            }
+        }
+        let key = match index {
+            Some(0) => SortKey::Name,   // Folder
+            Some(1) => SortKey::Size,   // Size
+            Some(2) => SortKey::Items,  // Contents
+            Some(3) => SortKey::Modified, // Modified
             _ => return,
         };
         let descending = cvs.primary_sort_order() == gtk::SortType::Descending;
@@ -617,14 +631,15 @@ impl ArborUi {
     }
 
     /// Open (scan) a folder, switching to the result view (docs/03 §1).
-    /// With the scan cache enabled (user request), a previously finished
-    /// scan of this folder is restored instantly and the view stays on it —
-    /// no automatic rescan (recalculating on every open defeated the cache;
-    /// refreshing is what ↻/Ctrl+R are for). Without a cache hit the folder
-    /// is scanned from scratch.
+    /// With the scan cache enabled (user request), a cached snapshot younger
+    /// than the cache TTL is restored instantly (stale-while-revalidate): the
+    /// view shows the cached result immediately and a live scan streams in on
+    /// top of it, rewriting the cache — so the cache keeps working when
+    /// files change. Refresh (↻/Ctrl+R) is a full rescan that never touches
+    /// the cache. Without a cache hit the folder is scanned from scratch.
     pub fn open_location(self: &Rc<Self>, path: &Path) {
         if !path.is_dir() {
-            self.toast(&format!("“{}” is not a valid folder", path.display()));
+            self.toast(&trf!("“{}” is not a valid folder", path.display()));
             return;
         }
 
@@ -639,12 +654,17 @@ impl ArborUi {
         };
         match cached {
             CacheLoad::None => self.start_scan(path),
-            CacheLoad::Ready(snapshot) => self.install_cached(path, snapshot),
+            CacheLoad::Ready(snapshot) => {
+                self.install_cached(path, snapshot);
+                // Stale-while-revalidate: stream a live rescan in on top of
+                // the restored snapshot so the view converges to disk.
+                self.start_refresh_scan(path);
+            }
             CacheLoad::Pending(receiver) => {
                 // Big snapshot: decode on the worker, spinner meanwhile.
                 self.result_view.show_page("spinner");
                 self.result_view
-                    .set_scan_progress(true, Some("Loading cached scan…"));
+                    .set_scan_progress(true, Some(tr("Loading cached scan…")));
                 self.state.borrow_mut().pending_cache = Some(receiver);
                 let ui = self.clone();
                 let path = path.to_path_buf();
@@ -671,7 +691,12 @@ impl ArborUi {
                         }
                     };
                     match outcome {
-                        Some(Some(snapshot)) => ui.install_cached(&path, snapshot),
+                        Some(Some(snapshot)) => {
+                            ui.install_cached(&path, snapshot);
+                            // Stale-while-revalidate, as in the synchronous
+                            // cache-hit path above.
+                            ui.start_refresh_scan(&path);
+                        }
                         _ => ui.start_scan(&path),
                     }
                     glib::ControlFlow::Break
@@ -680,20 +705,29 @@ impl ArborUi {
         }
     }
 
-    /// True re-scan of the current location (S23): bypasses the cache read
-    /// entirely and rebuilds the tree from disk.
-    pub fn rescan_current(self: &Rc<Self>) {
+    /// True re-scan of the current location (S23): never reads the cache —
+    /// the fresh tree comes straight from disk.
+    pub fn refresh_current(self: &Rc<Self>) {
         let Some(path) = self.current_location() else { return };
         self.cancel_scan();
         self.start_scan(&path);
     }
 
+    /// Background revalidation after a cache restore: identical to a fresh
+    /// scan, but the restored snapshot stays on screen and the scan merges
+    /// into it (listings drop stale children, measurements refine them),
+    /// and the finished scan rewrites the cache file. The user sees the
+    /// cached numbers immediately and the true ones as they arrive.
+    pub fn start_refresh_scan(self: &Rc<Self>, path: &Path) {
+        self.launch_scan(path, true);
+    }
+
     /// Header/state shared by every path into the result view (docs/01 §3):
-    /// Back + Rescan appear, the Main Menu button does not — the header is
+    /// Back + Refresh appear, the Main Menu button does not — the header is
     /// [‹ Back] [pill] [↻] [window controls] (docs/10 §2).
     fn prepare_result_view(self: &Rc<Self>, path: &Path) {
         self.back_btn.set_visible(true);
-        self.rescan_btn.set_visible(true);
+        self.refresh_btn.set_visible(true);
         self.menu_btn.set_visible(false);
         self.title_stack().set_visible_child_name("pill");
         self.pill_icon.set_icon_name(Some(if path.to_path_buf() == glib::home_dir() {
@@ -736,9 +770,10 @@ impl ArborUi {
 
     /// Install a restored snapshot as the displayed tree and finalize the
     /// view exactly like a completed scan (rows, charts, recents) — minus
-    /// the rescan: the cache hit is the result until the user asks for
-    /// fresh data (↻/Ctrl+R). A toast states the restore and its age so a
-    /// stale snapshot is never mistaken for a fresh scan.
+    /// the background refresh replaces it (stale-while-revalidate): the
+    /// cache hit is shown first, a live rescan merges in on top of it.
+    /// A toast states the restore and its age so a stale snapshot is never
+    /// mistaken for a fresh scan.
     fn install_cached(self: &Rc<Self>, path: &Path, snapshot: crate::cache::CachedScan) {
         let scanned_at = snapshot.scanned_at;
         {
@@ -759,10 +794,7 @@ impl ArborUi {
         self.rebuild_rows();
         self.show_chart_page();
         self.select_largest_child();
-        self.toast(&format!(
-            "Restored scan from cache ({})",
-            format_scanned_at(scanned_at)
-        ));
+        self.toast(&trf!("Restored scan from cache ({})", format_scanned_at(scanned_at)));
         // Recents parity with a completed scan (docs/03 §6) — except mount
         // roots and the home folder, as in `Finished` (no duplicate rows) —
         // deferred off the restore path like the settle housekeeping there.
@@ -782,23 +814,40 @@ impl ArborUi {
     /// Spin up the scanner and its drain loop, rebuilding the tree from
     /// scratch: the spinner page shows while the worker streams updates.
     fn start_scan(self: &Rc<Self>, path: &Path) {
+        self.launch_scan(path, false);
+    }
+
+    fn launch_scan(self: &Rc<Self>, path: &Path, merge: bool) {
         {
             let mut state = self.state.borrow_mut();
             state.current = Some(path.to_path_buf());
             state.current_folder = path.to_path_buf();
-            state.tree = None;
-            state.expanded.clear();
-            state.pending_autoselect = true;
             state.scan_entries = 0;
             state.scan_bytes = 0;
             // Stale projections from the previous tree are gone.
             state.rings_cache = None;
             state.treemap_cache = None;
+            if merge {
+                // Stale-while-revalidate: keep the restored snapshot (and
+                // the user's expansion/selection context) on screen; the
+                // streaming updates converge it to disk.
+                state.pending_autoselect = false;
+            } else {
+                state.tree = None;
+                state.expanded.clear();
+                state.pending_autoselect = true;
+            }
         }
 
-        self.result_view.show_page("spinner");
-        self.result_view.set_scan_progress(true, Some("Scanning…"));
-        self.result_view.set_rows(&[]);
+        if merge {
+            // Keep the restored view; only the progress bar signals the
+            // background refresh.
+            self.result_view.set_scan_progress(true, Some(tr("Refreshing…")));
+        } else {
+            self.result_view.show_page("spinner");
+            self.result_view.set_scan_progress(true, Some(tr("Scanning…")));
+            self.result_view.set_rows(&[]);
+        }
 
         let ignored = self.settings.borrow().ignored.clone();
         let recursive = self.settings.borrow().recursive_mounts;
@@ -980,11 +1029,21 @@ impl ArborUi {
             ScanUpdate::Failed { path } => {
                 self.result_view.set_scan_progress(false, None);
                 self.cancel_scan();
-                self.show_start();
-                self.toast(&format!(
-                    "“{}” is not a valid folder",
-                    path.display()
-                ));
+                if self.state.borrow().tree.is_some() {
+                    // Background refresh of a restored snapshot failed —
+                    // keep showing the cached data instead of punting to
+                    // the start page.
+                    self.toast(&trf!(
+                        "Could not refresh “{}” — showing cached data",
+                        path.display()
+                    ));
+                } else {
+                    self.show_start();
+                    self.toast(&trf!(
+                        "“{}” is not a valid folder",
+                        path.display()
+                    ));
+                }
             }
             ScanUpdate::Cancelled => {
                 // The view is already gone; nothing to render.
@@ -1064,7 +1123,7 @@ impl ArborUi {
             // worker streams updates.
             if self.state.borrow().scan.is_some() {
                 let state = self.state.borrow();
-                let text = format!(
+                let text = trf!(
                     "{} items · {} scanned",
                     state.scan_entries,
                     crate::format::size(state.scan_bytes)
@@ -1214,12 +1273,12 @@ impl ArborUi {
         self.result_view.set_rows(&[]);
         *self.item_popover.borrow_mut() = None;
         self.back_btn.set_visible(false);
-        self.rescan_btn.set_visible(false);
+        self.refresh_btn.set_visible(false);
         // The Main Menu lives on the start-page header (docs/01 §1).
         self.menu_btn.set_visible(true);
         self.title_stack().set_visible_child_name("title");
         self.stack.set_visible_child_name("start");
-        self.window.set_title(Some("Devices & Locations"));
+        self.window.set_title(Some(tr("Devices & Locations")));
     }
 
     fn cancel_scan(&self) {
@@ -1241,7 +1300,7 @@ impl ArborUi {
     /// Human display name of a location (docs/02 §8).
     pub fn display_name(&self, path: &Path) -> String {
         if path.to_path_buf() == glib::home_dir() {
-            return "Home Folder".to_string();
+            return tr("Home Folder").to_string();
         }
         for mount in crate::mounts::list_mounts() {
             if mount.root == path {
@@ -1302,9 +1361,9 @@ impl ArborUi {
         }
         let menu = gio::Menu::new();
         for (label, action) in [
-            ("Open Externally", "win.open-externally"),
-            ("Copy Path to Clipboard", "win.copy-path"),
-            ("Move to Trash", "win.trash-item"),
+            (tr("Open Externally"), "win.open-externally"),
+            (tr("Copy Path to Clipboard"), "win.copy-path"),
+            (tr("Move to Trash"), "win.trash-item"),
         ] {
             let item = gio::MenuItem::new(Some(label), None);
             item.set_action_and_target_value(Some(action), Some(&path.to_variant()));
@@ -1340,7 +1399,7 @@ impl ArborUi {
             .await
             .is_err()
             {
-                ui.toast("Failed to open file");
+                ui.toast(tr("Failed to open file"));
             }
         });
     }
@@ -1350,7 +1409,7 @@ impl ArborUi {
     fn copy_path(&self, path: &str) {
         if let Some(display) = gtk::gdk::Display::default() {
             display.clipboard().set_text(path);
-            self.toast("Copied to clipboard");
+            self.toast(tr("Copied to clipboard"));
         }
     }
 
@@ -1372,8 +1431,11 @@ impl ArborUi {
         let is_dir = std::fs::metadata(path).map(|m| m.is_dir()).unwrap_or(false);
         let record = crate::trash::undo_record(path);
         if let Err(err) = crate::trash::trash(path) {
-            let kind = if is_dir { "folder" } else { "file" };
-            self.toast(&format!("Failed to move {} to Trash", kind));
+            self.toast(if is_dir {
+                tr("Failed to move folder to Trash")
+            } else {
+                tr("Failed to move file to Trash")
+            });
             eprintln!("arbor: trash failed for {}: {err}", path.display());
             return;
         }
@@ -1386,12 +1448,12 @@ impl ArborUi {
             state.undo = Some(record);
         }
         // R8: row removed and totals recomputed immediately (optimistic —
-        // exact figures return with the next rescan).
+        // exact figures return with the next refresh).
         self.rebuild_rows();
-        let toast = adw::Toast::new("Moved to Trash");
+        let toast = adw::Toast::new(tr("Moved to Trash"));
         toast.set_timeout(5);
         toast.set_priority(adw::ToastPriority::High);
-        toast.set_button_label(Some("Undo"));
+        toast.set_button_label(Some(tr("Undo")));
         toast.set_action_name(Some("win.undo-trash"));
         self.toast_overlay.add_toast(toast);
     }
@@ -1407,7 +1469,7 @@ impl ArborUi {
         match result {
             Ok(()) => {
                 self.state.borrow_mut().undo = None; // one-shot
-                self.toast("Restored from Trash");
+                self.toast(tr("Restored from Trash"));
                 // Re-measure so the restored item is shown (the displayed
                 // totals were optimistic after the trash operation).
                 if let Some(current) = self.current_location() {
@@ -1415,7 +1477,7 @@ impl ArborUi {
                 }
             }
             Err(reason) => {
-                self.toast(&format!("Failed to restore from Trash: {reason}"));
+                self.toast(&trf!("Failed to restore from Trash: {}", reason));
             }
         }
     }
@@ -1456,7 +1518,7 @@ use crate::models::EntryMeta;
 /// today's scans, full date+time otherwise.
 fn format_scanned_at(secs: u64) -> String {
     let Ok(dt) = glib::DateTime::from_unix_local(secs as i64) else {
-        return "unknown time".into();
+        return tr("unknown time").into();
     };
     let now = glib::DateTime::now_local().unwrap_or_else(|_| dt.clone());
     let today = dt.year() == now.year()
@@ -1464,7 +1526,7 @@ fn format_scanned_at(secs: u64) -> String {
         && dt.day_of_month() == now.day_of_month();
     dt.format(if today { "%H:%M" } else { "%Y-%m-%d %H:%M" })
         .map(|s| s.to_string())
-        .unwrap_or_else(|_| "unknown time".into())
+        .unwrap_or_else(|_| tr("unknown time").into())
 }
 
 /// What the drain tick wants next from the scheduler.
@@ -1639,7 +1701,7 @@ fn fill_row(
     row.set_modified_str(
         node.mtime
             .map(|m| crate::format::relative_day(m, now))
-            .unwrap_or_else(|| "Unknown".to_string())
+            .unwrap_or_else(|| tr("Unknown").to_string())
             .as_str(),
     );
     row.set_percent(node.size as f64 / total as f64);

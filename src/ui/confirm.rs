@@ -9,6 +9,8 @@ use std::path::Path;
 use adw::prelude::*;
 use gtk::{Align, Orientation};
 
+use crate::i18n::tr;
+
 /// Ask for confirmation before moving `path` to the Trash.
 ///
 /// `on_confirm` runs only when the user explicitly activates the
@@ -20,14 +22,14 @@ pub fn confirm_trash(
     is_dir: bool,
     on_confirm: impl FnOnce() + 'static,
 ) {
-    let kind = if is_dir { "folder" } else { "file" };
+    let kind = if is_dir { tr("Move folder to Trash?") } else { tr("Move file to Trash?") };
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| path.display().to_string());
 
     let dialog = adw::AlertDialog::builder()
-        .heading(format!("Move {} to Trash?", kind))
+        .heading(kind)
         .build();
 
     // R2/R9: show the item exactly as it will be trashed.
@@ -35,8 +37,8 @@ pub fn confirm_trash(
     let grid = gtk::Grid::new();
     grid.set_column_spacing(12);
     grid.set_row_spacing(4);
-    let name_key = gtk::Label::new(Some(if is_dir { "Folder:" } else { "File:" }));
-    let path_key = gtk::Label::new(Some("Path:"));
+    let name_key = gtk::Label::new(Some(if is_dir { tr("Folder:") } else { tr("File:") }));
+    let path_key = gtk::Label::new(Some(tr("Path:")));
     for key in [&name_key, &path_key] {
         key.set_halign(Align::Start);
         key.add_css_class("dim-label");
@@ -54,14 +56,10 @@ pub fn confirm_trash(
     grid.attach(&path_key, 0, 1, 1, 1);
     grid.attach(&path_val, 1, 1, 1, 1);
     details.append(&grid);
-    let explanation = gtk::Label::new(Some(&if is_dir {
-        "The folder and all of its contents will be moved to the Trash. \
-         You can restore it from the Trash later."
-            .to_string()
+    let explanation = gtk::Label::new(Some(if is_dir {
+        tr("The folder and all of its contents will be moved to the Trash. You can restore it from the Trash later.")
     } else {
-        "The file will be moved to the Trash. You can restore it from the \
-         Trash later."
-            .to_string()
+        tr("The file will be moved to the Trash. You can restore it from the Trash later.")
     }));
     explanation.set_wrap(true);
     explanation.set_xalign(0.0);
@@ -72,8 +70,8 @@ pub fn confirm_trash(
     // R3: Cancel is the default; the destructive button is never focused
     // and never triggered by Enter. Escape maps to the close response,
     // which is also Cancel.
-    dialog.add_response("cancel", "Cancel");
-    dialog.add_response("trash", "Move to Trash");
+    dialog.add_response("cancel", tr("Cancel"));
+    dialog.add_response("trash", tr("Move to Trash"));
     dialog.set_response_appearance("trash", adw::ResponseAppearance::Destructive);
     dialog.set_default_response(Some("cancel"));
     dialog.set_close_response("cancel");

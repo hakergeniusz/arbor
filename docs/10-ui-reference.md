@@ -35,7 +35,7 @@ virtual display — they are not UI elements.
 | 23 | Clipboard verification | `D-clipboard-pasted.png` | absolute path pasted into chooser entry |
 | 24 | Failure toast | `D-failed-to-open-infobar2.png`, `E-trash-fail-toast2.png` | “Failed to open file” / “Failed to trash file”, ✕ dismiss |
 | 25 | After trash | `E-after-trash-settled.png`, `E-after-file-trash.png` | row gone; pinned totals stale |
-| 26 | Rescan result | `E-rescan-check.png` | refreshed totals (8.3 kB / 2 items) |
+| 26 | Refresh result | `E-refresh-check.png` | refreshed totals (8.3 kB / 2 items) |
 | 27 | Empty-dir result | `B-empty-dir-scan.png` | single row; one flat gray tile |
 | 28 | Permission-error result | `B-perm-error-scan.png` | red name, blank Size/Contents |
 | 29 | Mid-scan snapshot | `B-bigtree-after-midscan.png` | 25 004 items; mid-scan addition absent |
@@ -52,7 +52,7 @@ virtual display — they are not UI elements.
 - Back ‹ — far left, only in result views.
 - Location pill — centered, wide; segments clickable; drive/home icon at its
   start.
-- Rescan ↻ — right of pill.
+- Refresh ↻ — right of pill.
 - Window controls — far right (minimize, maximize, close).
 
 ## 3. Item list row anatomy

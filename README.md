@@ -30,6 +30,21 @@ GUI validation (Xvfb, hermetic session) and the acceptance scenarios are
 described in `docs/09-test-scenarios.md`; implementation evidence in
 `docs/FINAL_REPORT.md`.
 
+## Localization
+
+The UI is available in English, Polish, German, French and Spanish.
+The language follows `LANGUAGE`/`LC_ALL`/`LANG` (like gettext); set
+`ARBOR_LANG=pl` (or `de`, `fr`, `es`, `en`) to override it. Strings live in
+`src/i18n.rs` — one match per language, keyed by the English source string,
+with English as the fallback. Layout notes for translators: every
+translation must keep the same `{}` placeholders in the same order as the
+English source.
+
+Cached scans are stored under `$XDG_CACHE_HOME/arbor/scans/` and expire
+after 12 hours. Opening a folder shows the cached snapshot immediately and
+refreshes it in the background; the Refresh button (Ctrl+R) always scans
+from disk and never reads the cache.
+
 ## Install / packaging
 
 | Format | Location | Status |

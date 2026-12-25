@@ -13,6 +13,9 @@
 
 use gtk::glib;
 
+use crate::i18n::tr;
+use crate::trf;
+
 /// Non-breaking space used by GLib between number and unit.
 pub const NBSP: &str = "\u{a0}";
 
@@ -24,9 +27,9 @@ pub fn size(bytes: u64) -> String {
 /// Format an item count, e.g. `28 items` / `1 item`.
 pub fn items(count: u64) -> String {
     if count == 1 {
-        "1 item".to_string()
+        tr("1 item").to_string()
     } else {
-        format!("{count} items")
+        trf!("{} items", count)
     }
 }
 
@@ -35,13 +38,13 @@ pub fn items(count: u64) -> String {
 /// "Today".
 pub fn relative_day(mtime_unix: i64, now: &glib::DateTime) -> String {
     let Ok(mtime) = glib::DateTime::from_unix_local(mtime_unix) else {
-        return "Unknown".to_string();
+        return tr("Unknown").to_string();
     };
     let days = calendar_days_between(now, &mtime); // positive → mtime in the past
     match days {
-        d if d <= 0 => "Today".to_string(),
-        1 => "1 day".to_string(),
-        d => format!("{d} days"),
+        d if d <= 0 => tr("Today").to_string(),
+        1 => tr("1 day").to_string(),
+        d => trf!("{} days", d),
     }
 }
 
@@ -85,6 +88,7 @@ mod tests {
 
     #[test]
     fn item_counts() {
+        crate::i18n::set_for_tests(crate::i18n::Lang::English);
         assert_eq!(items(1), "1 item");
         assert_eq!(items(28), "28 items");
         assert_eq!(items(0), "0 items");
@@ -92,6 +96,7 @@ mod tests {
 
     #[test]
     fn relative_days() {
+        crate::i18n::set_for_tests(crate::i18n::Lang::English);
         let base = glib::DateTime::from_unix_local(0).unwrap(); // 1970-01-01 local
         assert_eq!(relative_day(0, &base), "Today");
         assert_eq!(relative_day(-86_400, &base), "1 day");

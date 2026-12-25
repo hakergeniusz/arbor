@@ -63,7 +63,7 @@ When a scan result is shown, the same window changes in place:
   a drive/home icon and the location name. In a result view it renders the
   breadcrumb path (e.g. `fixture-basic / docs`); each segment is clickable
   and navigates to that ancestor (see `02`).
-- A **Rescan** button (circular-arrows icon) sits right of the pill.
+- A **Refresh** button (circular-arrows icon) sits right of the pill.
 - The window title (as reported to the window manager and the accessibility
   tree) becomes the **location’s display name** (e.g. “fixture-basic”,
   “acer-archlinux”, “Home Folder” shows as the location name in the pill but
@@ -134,7 +134,7 @@ a **“Search shortcuts”** entry at top, then grouped, scrollable lists
 **General**: Show Help — F1 · Open Main Menu — F10 · Quit — Ctrl+Q ·
 Show Keyboard Shortcuts — Ctrl+? · Show Preferences — Ctrl+,
 
-**Scanning**: Scan Folder — Ctrl+O · Rescan Current Location — Ctrl+R
+**Scanning**: Scan Folder — Ctrl+O · Refresh Current Location — Ctrl+R
 
 (S03, `screenshots/A-keyboard-shortcuts.png`, `screenshots/A-shortcuts-bottom.png`)
 

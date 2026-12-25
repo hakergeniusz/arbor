@@ -11,6 +11,8 @@ use gtk::glib;
 use gtk::glib::prelude::*;
 use gtk::glib::Properties;
 
+use crate::i18n::tr;
+
 mod imp {
     use super::*;
     use gtk::glib::subclass::prelude::*;
@@ -95,7 +97,7 @@ impl ScanRow {
         format!(
             "{}{}{} {} {} {}",
             if self.is_dir() && !self.is_location() && self.has_children() {
-                if self.expanded() { "expanded, " } else { "collapsed, " }
+                if self.expanded() { tr("expanded, ") } else { tr("collapsed, ") }
             } else {
                 ""
             },

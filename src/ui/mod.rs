@@ -40,7 +40,7 @@ pub enum StartLocation {
 impl StartLocation {
     pub fn display_name(&self) -> String {
         match self {
-            StartLocation::Home => "Home Folder".to_string(),
+            StartLocation::Home => crate::i18n::tr("Home Folder").to_string(),
             StartLocation::Mount(m) => m.name.clone(),
             StartLocation::Recent(p) => p
                 .file_name()

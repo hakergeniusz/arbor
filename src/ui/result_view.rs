@@ -15,6 +15,7 @@ use gtk::{Align, Orientation};
 use super::charts::{RingsChart, TreemapChart};
 use super::scan_row::ScanRow;
 use super::ChartMode;
+use crate::i18n::tr;
 
 /// Right-click callback: (row, model position, source widget, x, y).
 pub type RowContextCb = Rc<dyn Fn(&ScanRow, u32, &gtk::Widget, f64, f64)>;
@@ -55,7 +56,7 @@ impl ResultView {
         info_label.set_halign(Align::Center);
         info_label.set_margin_top(6);
         info_label.set_margin_bottom(6);
-        info_label.set_markup("<b>Files may take more space than shown</b>");
+        info_label.set_markup(tr("<b>Files may take more space than shown</b>"));
         infobar.append(&info_label);
         root.append(&infobar);
 
@@ -100,20 +101,20 @@ impl ResultView {
         let row_context_cb: Rc<RefCell<Option<RowContextCb>>> = Rc::new(RefCell::new(None));
 
         let folder_col =
-            gtk::ColumnViewColumn::new(Some("Folder"), Some(folder_factory(row_context_cb.clone())));
+            gtk::ColumnViewColumn::new(Some(tr("Folder")), Some(folder_factory(row_context_cb.clone())));
         folder_col.set_resizable(true);
         folder_col.set_expand(true);
         folder_col.set_sorter(Some(&row_sorter(CellKind::Name)));
         column_view.append_column(&folder_col);
-        let size_col = text_column("Size", CellKind::Size, &row_context_cb);
+        let size_col = text_column(tr("Size"), CellKind::Size, &row_context_cb);
         size_col.set_fixed_width(88);
         size_col.set_sorter(Some(&row_sorter(CellKind::Size)));
         column_view.append_column(&size_col);
-        let items_col = text_column("Contents", CellKind::Items, &row_context_cb);
+        let items_col = text_column(tr("Contents"), CellKind::Items, &row_context_cb);
         items_col.set_fixed_width(92);
         items_col.set_sorter(Some(&row_sorter(CellKind::Items)));
         column_view.append_column(&items_col);
-        let modified_col = text_column("Modified", CellKind::Modified, &row_context_cb);
+        let modified_col = text_column(tr("Modified"), CellKind::Modified, &row_context_cb);
         modified_col.set_fixed_width(82);
         modified_col.set_sorter(Some(&row_sorter(CellKind::Modified)));
         column_view.append_column(&modified_col);
@@ -153,8 +154,8 @@ impl ResultView {
         toggle_bar.set_margin_bottom(12);
         toggle_bar.set_margin_end(12);
         toggle_bar.add_css_class("linked");
-        let toggle_rings = gtk::ToggleButton::with_label("Rings Chart");
-        let toggle_treemap = gtk::ToggleButton::with_label("Treemap Chart");
+        let toggle_rings = gtk::ToggleButton::with_label(tr("Rings Chart"));
+        let toggle_treemap = gtk::ToggleButton::with_label(tr("Treemap Chart"));
         toggle_treemap.set_group(Some(&toggle_rings));
         toggle_rings.set_active(true);
         toggle_bar.append(&toggle_rings);

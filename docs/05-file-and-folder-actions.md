@@ -57,7 +57,7 @@ application uses elsewhere.
   of any kind**. For both folders and files.
 - The row disappears from the list right away.
 - The pinned location row’s totals are **NOT refreshed** (stale size/items
-  until a manual Rescan; observed: after trashing a folder holding 94.65 %
+  until a manual Refresh; observed: after trashing a folder holding 94.65 %
   of a fixture, the root row still showed the old 78.0 kB / 5 items).
   (S14b, `screenshots/E-after-trash-settled.png`)
 - Success produces **no toast or other feedback** (absence of feedback is
@@ -77,10 +77,10 @@ which deliberately differs from the observed no-confirmation behavior.
 
 ## 5. Post-action refresh (Observed)
 
-- Move to Trash: row removed immediately; **totals stale** until Rescan.
+- Move to Trash: row removed immediately; **totals stale** until Refresh.
 - No other list/chart updates were triggered by actions.
-- Rescan (↻ / Ctrl+R) recomputes everything including the pinned row’s
-  totals (verified: after rescan the fixture root showed the refreshed
+- Refresh (↻ / Ctrl+R) recomputes everything including the pinned row’s
+  totals (verified: after refresh the fixture root showed the refreshed
   8.3 kB / 2 items).
 
 **Arbor requirement**: after a successful trash operation Arbor refreshes
