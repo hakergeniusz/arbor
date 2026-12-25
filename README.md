@@ -33,7 +33,7 @@ described in `docs/09-test-scenarios.md`; implementation evidence in
 ## Localization
 
 The UI is available in English, Polish, German, French and Spanish.
-The language follows `$APP_LANG` (explicit override) → `LANGUAGE` →
+The language follows `ARBOR_LANG` (explicit override) → `LANGUAGE` →
 `LC_ALL` → `LC_MESSAGES` → `LANG` (like gettext); set `ARBOR_LANG=pl` (or `de`, `fr`, `es`, `en`) to override it. Strings live in
 `src/i18n.rs` — one match per language, keyed by the English source string,
 with English as the fallback. A locale of C/POSIX disables translations entirely (English), matching gettext. Layout notes for translators: every
