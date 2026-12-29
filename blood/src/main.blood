@@ -303,7 +303,7 @@ priv fn build_rows(mut s: State) needs { fsx.Sys } {
         items_label: items(s.tree.nodes[idx].items, 0i32),
         day_label: day,
         percent_label: "",
-        hue: 0u8,
+        hue: 8u8,
         error: s.tree.nodes[idx].error,
     })
     collect_rows(s, idx, 1u64, total, now, mut rows)
