@@ -148,7 +148,7 @@ pub fn draw(s: State, mut v: adw.app.View<Msg>) {
                         let i: u64 = 0u64
                         while i < s.mounts.len() {
                             let m = s.mounts[i]
-                            v.action_row("mount_${i}", m.name.clone(), m.root.clone(), .ScanPath { path: m.root.clone() })
+                            v.action_row("mount_${i}", m.name.clone(), "${m.root}  ·  ${size(m.available)} free of ${size(m.total)}", .ScanPath { path: m.root.clone() })
                             i += 1u64
                         }
                     }
