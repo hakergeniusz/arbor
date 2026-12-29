@@ -287,6 +287,62 @@ pub fn Tree.detach(mut t: Tree, path: str) -> Option<u64> {
     .Some(idx)
 }
 
+fn ascii_fold(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+/// Case-insensitive folder-name comparison (ties broken by case-sensitive bytes).
+pub fn compare_folder_names(a: str, b: str) -> Ordering {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let n = if ab.len() < bb.len() { ab.len() } else { bb.len() }
+    let i: u64 = 0u64
+    while i < n {
+        let ac = ascii_fold(ab[i])
+        let bc = ascii_fold(bb[i])
+        if ac < bc { return .Less }
+        if ac > bc { return .Greater }
+        i += 1u64
+    }
+    if ab.len() < bb.len() { return .Less }
+    if ab.len() > bb.len() { return .Greater }
+    .Equal
+}
+
+/// Step a selection index by delta, clamping to [0, count-1]; -1 when empty.
+pub fn step_index(current: i64, delta: i64, count: u64) -> i64 {
+    if count == 0u64 { return -1i64 }
+    let n = count.to_i64()
+    if current < 0i64 {
+        if delta < 0i64 { return n - 1i64 }
+        return 0i64
+    }
+    let next = current + delta
+    if next < 0i64 { 0i64 } else if next >= n { n - 1i64 } else { next }
+}
+
+/// Absolute paths from `/` down to `path` inclusive, one per breadcrumb segment.
+pub fn breadcrumb_paths(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if path.is_empty() { return out }
+    let trimmed = if path.ends_with("/") && path.len() > 1u64 { path[0u64..path.len() - 1u64].clone() } else { path.clone() }
+    let acc: str = ""
+    let abs = trimmed.starts_with("/")
+    for part in trimmed.split("/") {
+        if part.is_empty() { continue }
+        acc = if acc.is_empty() {
+            if abs { "/$part" } else { part.clone() }
+        } else if acc == "/" {
+            "/$part"
+        } else {
+            "$acc/$part"
+        }
+        out.push(acc.clone())
+    }
+    if out.is_empty() { out.push("/") }
+    out
+}
+
 /// Read-only view of a node's ancestors from root to `idx` as index list.
 pub fn Tree.ancestors(t: Tree, mut idx: u64) -> Vec<u64> {
     let chain: Vec<u64> = []

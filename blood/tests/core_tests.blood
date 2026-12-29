@@ -343,3 +343,35 @@ test "trash_recorded_path_and_conservative_restore" {
         assert precious == "precious"
     }
 }
+
+test "breadcrumb_paths_split_from_root" {
+    let crumbs = breadcrumb_paths("/tmp/arbor/docs")
+    assert crumbs.len() == 3u64
+    assert crumbs[0u64] == "/tmp"
+    assert crumbs[1u64] == "/tmp/arbor"
+    assert crumbs[2u64] == "/tmp/arbor/docs"
+    let slash = breadcrumb_paths("/")
+    assert slash.len() == 1u64
+    assert slash[0u64] == "/"
+    assert breadcrumb_paths("").is_empty()
+    let trailing = breadcrumb_paths("/a/b/")
+    assert trailing.len() == 2u64
+    assert trailing[1u64] == "/a/b"
+    let rel = breadcrumb_paths("x/y")
+    assert rel.len() == 2u64
+    assert rel[0u64] == "x"
+    assert rel[1u64] == "x/y"
+}
+
+test "folder_name_sorting_and_selection_step" {
+    assert compare_folder_names("Beta", "alpha") == .Greater
+    assert compare_folder_names("Alpha", "alpha") == .Equal
+    assert compare_folder_names(".hidden", "a") == .Less
+    assert compare_folder_names("a", "aa") == .Less
+    assert step_index(-1i64, 1i64, 3u64) == 0i64
+    assert step_index(-1i64, -1i64, 3u64) == 2i64
+    assert step_index(0i64, 1i64, 3u64) == 1i64
+    assert step_index(2i64, 1i64, 3u64) == 2i64
+    assert step_index(0i64, -1i64, 3u64) == 0i64
+    assert step_index(0i64, 1i64, 0u64) == -1i64
+}

@@ -1,5 +1,6 @@
 /// Small GTK/GIO helpers that blood-gtk v0.4.0 does not expose yet:
-/// GSettings access, session D-Bus name/paste calls, text clipboard, open-uri, trash.
+/// GSettings access, session D-Bus name/paste calls, text clipboard, open-uri, trash,
+/// a right-click row context menu, and window-size capture on close.
 namespace gioextra
 
 @repr(transparent) @derive(Copy, Eq)
@@ -25,6 +26,11 @@ pub extern service Sys {
     fn trash_file(path: std.ffi.CStr) -> i32 = "blood_gioextra_trash_file"
     fn free_string(raw: u64) = "blood_gioextra_free_string"
     fn free_strv(raw: u64) = "blood_gioextra_free_strv"
+    fn install_row_menu(wake_tag: u32) -> i32 = "blood_gioextra_install_row_menu"
+    fn show_row_menu_for_path(path: std.ffi.CStr) -> i32 = "blood_gioextra_show_row_menu_for_path"
+    fn take_row_action(out: [u8]) -> i64 = "blood_gioextra_take_row_action"
+    fn window_last_width() -> i32 = "blood_gioextra_window_last_width"
+    fn window_last_height() -> i32 = "blood_gioextra_window_last_height"
 }
 
 priv fn to_cstr(s: str) -> std.ffi.CStr needs { std.mem.Arena } {
@@ -100,4 +106,32 @@ pub fn open_uri(uri: str) -> bool needs { Sys } {
 }
 pub fn trash_file(path: str) -> bool needs { Sys } {
     provide { std.mem.Arena } { Sys.trash_file(to_cstr(path)) != 0i32 }
+}
+
+/// Attach the secondary-click (right-click) row context menu to the main window.
+/// The clicked row is identified by its `arbor-row` CSS class and path tooltip;
+/// choosing an item wakes the app with `wake_tag` and queues the action text.
+pub fn install_row_menu(wake_tag: u32) -> bool needs { Sys } {
+    Sys.install_row_menu(wake_tag) != 0i32
+}
+
+/// Open the item context menu for `path` from the keyboard (Shift+F10/Menu).
+pub fn show_row_menu_for_path(path: str) -> bool needs { Sys } {
+    provide { std.mem.Arena } { Sys.show_row_menu_for_path(to_cstr(path)) != 0i32 }
+}
+
+/// Take the queued context-menu choice as "action\npath" (one shot).
+pub fn take_row_action() -> Option<str> needs { Sys } {
+    let buf: [u8] = [0u8; 8192u64]
+    let n = Sys.take_row_action(buf)
+    if n <= 0i64 { return .None }
+    let text = try { std.text.from_utf8_slice(buf[0u64..n.to_u64()])? } catch { std.Malformed { .. } => return .None }
+    .Some(text)
+}
+
+/// Window size recorded when the window last closed, if any.
+pub fn window_last_size() -> Option<(i32, i32)> needs { Sys } {
+    let w = Sys.window_last_width()
+    let h = Sys.window_last_height()
+    if w > 0i32 && h > 0i32 { .Some((w, h)) } else { .None }
 }
