@@ -87,6 +87,7 @@ pub enum Msg {
     MoveSelection { delta: i64 }
     ActivateSelected
     OpenRowMenu
+    OpenMainMenu
     CopyVersion
     CrumbNavigate { path: str }
     RowMenuWake
@@ -871,6 +872,7 @@ pub fn draw(s: State, mut v: adw.app.View<Msg>) {
     v.shortcut("back_esc", "Escape", .Back)
     v.shortcut("item_menu", "<Shift>F10", .OpenRowMenu)
     v.shortcut("item_menu_key", "Menu", .OpenRowMenu)
+    v.shortcut("main_menu", "F10", .OpenMainMenu)
 
     if s.view == 2u8 {
         v.toolbar_view("prefs_tv", "Preferences", "Arbor") { mut v =>
@@ -972,6 +974,7 @@ pub fn draw(s: State, mut v: adw.app.View<Msg>) {
         v.toolbar_view("start_tv", "Devices & Locations", "") { mut v =>
             v.header_end { mut v =>
                 v.menu_button("main_menu", "open-menu-symbolic", "Main Menu", MENU_ITEMS[..], { act => .Menu { action: act.clone() } })
+                v.css("main-menu")
             }
             v.scroll("start_scroll") { mut v =>
                 v.clamp("start_clamp", 580i32) { mut v =>
@@ -1222,6 +1225,9 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: adw.app.Cmds<Msg>)
             if !s.selected_path.is_empty() {
                 let _ = gioextra.show_row_menu_for_path(s.selected_path.clone())
             }
+        }
+        .OpenMainMenu => {
+            let _ = gioextra.popup_main_menu()
         }
         .CopyVersion => {
             let _ = gioextra.clipboard_set_text(VERSION_LABEL)

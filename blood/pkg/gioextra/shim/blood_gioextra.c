@@ -65,6 +65,8 @@ extern void gtk_event_controller_set_propagation_phase(GtkEventController *contr
 extern GtkWidget *gtk_widget_pick(GtkWidget *widget, double x, double y, int flags);
 extern GtkWidget *gtk_widget_get_parent(GtkWidget *widget);
 extern GtkWidget *gtk_widget_get_first_child(GtkWidget *widget);
+extern GtkWidget *gtk_widget_get_next_sibling(GtkWidget *widget);
+extern void gtk_menu_button_popup(void *menu_button);
 extern gboolean gtk_widget_has_css_class(GtkWidget *widget, const char *name);
 extern void gtk_widget_add_css_class(GtkWidget *widget, const char *name);
 extern char *gtk_widget_get_tooltip_text(GtkWidget *widget);
@@ -355,6 +357,26 @@ int32_t blood_gioextra_install_row_menu(uint32_t wake_tag) {
     g_signal_connect_data(window, "close-request", (void (*)(void))on_window_close_request, NULL, NULL, 0);
     g_signal_connect_data(window, "destroy", (void (*)(void))on_window_destroy, NULL, NULL, 0);
     g_menu_installed = 1;
+    return 1;
+}
+
+static GtkWidget *find_widget_css(GtkWidget *root, const char *css_class) {
+    if (!root) return NULL;
+    if (gtk_widget_has_css_class(root, css_class)) return root;
+    GtkWidget *child = gtk_widget_get_first_child(root);
+    while (child) {
+        GtkWidget *hit = find_widget_css(child, css_class);
+        if (hit) return hit;
+        child = gtk_widget_get_next_sibling(child);
+    }
+    return NULL;
+}
+
+int32_t blood_gioextra_popup_main_menu(void) {
+    if (!g_main_window) return 0;
+    GtkWidget *btn = find_widget_css(g_main_window, "main-menu");
+    if (!btn) return 0;
+    gtk_menu_button_popup((void *)btn);
     return 1;
 }
 
