@@ -375,3 +375,15 @@ test "folder_name_sorting_and_selection_step" {
     assert step_index(0i64, -1i64, 3u64) == 0i64
     assert step_index(0i64, 1i64, 0u64) == -1i64
 }
+
+
+test "clean_recents_removes_home_and_mount_roots" {
+    let s = Settings {}
+    s.push_recent("/home/me")
+    s.push_recent("/mnt/data")
+    s.push_recent("/home/me/projects")
+    assert s.clean_recents("/home/me", ["/mnt/data"])
+    assert s.recents.len() == 1u64
+    assert s.recents[0u64] == "/home/me/projects"
+    assert !s.clean_recents("/home/me", ["/mnt/data"])
+}

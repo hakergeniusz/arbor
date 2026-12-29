@@ -49,6 +49,23 @@ pub fn Settings.remove_ignored(mut s: Settings, path: str) {
     s.ignored = move kept
 }
 
+/// Drop home and mount roots from persisted recents (one-time cleanup parity
+/// with the Rust app). Returns true when the list changed.
+pub fn Settings.clean_recents(mut s: Settings, home: str, mount_roots: Vec<str>) -> bool {
+    let kept: Vec<str> = []
+    let changed = false
+    for p in s.recents {
+        let drop = false
+        if !home.is_empty() && p == home { drop = true }
+        for root in mount_roots.clone() {
+            if p == root { drop = true }
+        }
+        if drop { changed = true } else { kept.push(p.clone()) }
+    }
+    if changed { s.recents = move kept }
+    changed
+}
+
 /// True when `path` is an ignored location or inside one (D15).
 pub fn Settings.is_ignored(s: Settings, path: str) -> bool {
     for ig in s.ignored {
