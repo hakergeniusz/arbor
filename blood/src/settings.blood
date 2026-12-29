@@ -1,7 +1,7 @@
 /// User-facing persistent state ($XDG_STATE_HOME/arbor/state.json).
 namespace arbor
 
-@derive(std.Json, Eq, Show)
+@derive(std.Json, Eq, Show, Copy)
 pub struct WindowSize {
     pub width: i32 = 0i32
     pub height: i32 = 0i32

@@ -7,7 +7,7 @@ Package {
         linux: Link {
             c_sources: ["shim/blood_fsx.c"]
             c_flags: ["-std=c23", "-O2", "-ffunction-sections", "-fdata-sections", "-fno-unwind-tables", "-fno-asynchronous-unwind-tables", "-Wall", "-Wextra", "-Wshadow", "-Werror"]
-            libs: ["gio-2.0", "gobject-2.0", "glib-2.0", "m"]
+            libs: ["gio-2.0", "gobject-2.0", "glib-2.0", "m", "pthread"]
         }
     }
 }

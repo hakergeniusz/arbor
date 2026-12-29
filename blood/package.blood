@@ -10,4 +10,7 @@ Package {
         Dep { name: "adw", source: .Git { url: "https://github.com/nskier/blood-gtk.git", tag: "v0.4.0", path: "pkg/adw" }, allow_ffi: true },
         Dep { name: "adw.app", source: .Git { url: "https://github.com/nskier/blood-gtk.git", tag: "v0.4.0", path: "pkg/adw.app" }, allow_ffi: true },
     ]
+    ffi: Ffi {
+        symbols: ["blood_arbor_*"]
+    }
 }

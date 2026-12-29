@@ -11,6 +11,7 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 #include <time.h>
+#include <pthread.h>
 
 #ifndef AT_FDCWD
 #define AT_FDCWD (-100)
@@ -134,4 +135,20 @@ int32_t blood_fsx_rename_noreplace(const char *from, const char *to) {
 #else
     return rename(from, to) == 0 ? 1 : 0;
 #endif
+}
+
+// Detached worker thread for background scanning: invokes the Blood-exported
+// scan worker with the hot-box handle. The worker frees the handle itself.
+extern int32_t blood_arbor_scan_worker(uint64_t handle);
+
+static void *blood_fsx_worker_main(void *arg) {
+    (void)blood_arbor_scan_worker((uint64_t)(uintptr_t)arg);
+    return NULL;
+}
+
+int32_t blood_fsx_spawn_worker(uint64_t handle) {
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, blood_fsx_worker_main, (void *)(uintptr_t)handle) != 0) return 0;
+    pthread_detach(thread);
+    return 1;
 }

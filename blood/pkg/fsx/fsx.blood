@@ -14,7 +14,7 @@ pub struct Stat {
     pub is_symlink: i32 = 0i32
 }
 
-pub extern service Sys {
+pub shareable extern service Sys {
     fn lstat(path: std.ffi.CStr, mut out: Stat) -> i32 = "blood_fsx_lstat"
     fn statvfs(path: std.ffi.CStr, mut total: u64, mut avail: u64) -> i32 = "blood_fsx_statvfs"
     fn geteuid() -> i32 = "blood_fsx_geteuid"
@@ -22,6 +22,7 @@ pub extern service Sys {
     fn local_day(ts: i64) -> i64 = "blood_fsx_local_day"
     fn list(path: std.ffi.CStr, mut out: [u8]) -> i64 = "blood_fsx_list"
     fn rename_noreplace(from: std.ffi.CStr, to: std.ffi.CStr) -> i32 = "blood_fsx_rename_noreplace"
+    fn spawn_worker(handle: u64) -> i32 = "blood_fsx_spawn_worker"
 }
 
 /// Thread-safe GLib main-context wakeup (defined in blood-gtk's gobject shim).
