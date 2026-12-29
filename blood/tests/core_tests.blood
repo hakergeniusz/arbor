@@ -1,0 +1,345 @@
+/// Ported core fixtures, arithmetic and safety tests (src/*.rs, tests/scanner_tests.rs).
+namespace arbor
+
+test "size_formatting_matches_glib" {
+    assert size(256u64) == "256 bytes"
+    assert size(4096u64) == "4.1${NBSP}kB"
+    assert size(8252u64) == "8.3${NBSP}kB"
+    assert size(10485760u64) == "10.5${NBSP}MB"
+    assert size(122297731u64) == "122.3${NBSP}MB"
+    assert size(102400u64) == "102.4${NBSP}kB"
+    assert size(1000000u64) == "1.0${NBSP}MB"
+    assert size(40u64) == "40 bytes"
+    assert size(0u64) == "0 bytes"
+}
+
+test "polish_plurals_and_item_counts" {
+    assert items_polish(1u64) == "1 element"
+    assert items_polish(2u64) == "2 elementy"
+    assert items_polish(4u64) == "4 elementy"
+    assert items_polish(5u64) == "5 elementów"
+    assert items_polish(11u64) == "11 elementów"
+    assert items_polish(12u64) == "12 elementów"
+    assert items_polish(14u64) == "14 elementów"
+    assert items_polish(21u64) == "21 elementów"
+    assert items_polish(22u64) == "22 elementy"
+    assert items_polish(112u64) == "112 elementów"
+    assert items(1u64, 0i32) == "1 item"
+    assert items(28u64, 0i32) == "28 items"
+    assert items(0u64, 0i32) == "0 items"
+}
+
+test "civil_days" {
+    assert days_from_civil(1970i64, 1i64, 1i64) == 0i64
+    assert days_from_civil(1970i64, 1i64, 2i64) == 1i64
+    assert days_from_civil(2026i64, 11i64, 4i64) - days_from_civil(2026i64, 10i64, 22i64) == 13i64
+    assert days_from_civil(2000i64, 3i64, 1i64) - days_from_civil(2000i64, 2i64, 28i64) == 2i64
+}
+
+test "tree_detach_recomputes_ancestors" {
+    let root_meta = EntryMeta { name: "root", path: "/root", is_dir: true, own_size: 10u64 }
+    let t = Tree.new_dir(root_meta)
+    let a = Tree.merge_entries(mut t, [
+        EntryMeta { name: "a", path: "/root/a", is_dir: true, own_size: 5u64 },
+        EntryMeta { name: "b", path: "/root/b", own_size: 400u64 },
+    ])
+    assert a == 2u64
+    assert Tree.apply_measured(mut t, "/root/a", 305u64, 3u64, false, 0i64)
+    assert Tree.apply_measured(mut t, "/root", 715u64, 6u64, false, 0i64)
+    assert t.nodes[t.root].size == 715u64
+    assert Tree.detach(mut t, "/root/a").is_some()
+    assert t.nodes[t.root].size == 410u64
+    assert t.nodes[t.root].items == 2u64
+    assert Tree.detach(mut t, "/root/b").is_some()
+    assert t.nodes[t.root].size == 10u64
+    assert t.nodes[t.root].items == 1u64
+    assert Tree.detach(mut t, "/root/nope").is_none()
+}
+
+test "merge_entries_idempotent_and_child_index" {
+    let root_meta = EntryMeta { name: "wide", path: "/wide", is_dir: true }
+    let t = Tree.new_dir(root_meta)
+    let first: Vec<EntryMeta> = []
+    for i in 0..100u64 {
+        let name = "d${pad3(i)}"
+        first.push(EntryMeta { name: name.clone(), path: "/wide/$name", is_dir: true })
+    }
+    assert Tree.merge_entries(mut t, first.clone()) == 100u64
+    assert Tree.merge_entries(mut t, first) == 0u64
+    assert Tree.find(t, "/wide/d007").is_some()
+    let sub: Vec<EntryMeta> = []
+    for i in 0..40u64 {
+        sub.push(EntryMeta { name: "new$i", path: "/wide/d007/new$i", is_dir: true })
+    }
+    assert Tree.merge_entries(mut t, sub) == 40u64
+    assert Tree.find(t, "/wide/d007/new39").is_some()
+    let idx = Tree.find(t, "/wide/d007").get()?
+    Tree.clear_children(mut t, idx)
+    assert Tree.find(t, "/wide/d007/new39").is_none()
+    assert Tree.merge_entries(mut t, [EntryMeta { name: "fresh", path: "/wide/d007/fresh" }]) == 1u64
+    assert Tree.apply_measured(mut t, "/wide/d007", 999u64, 2u64, false, 0i64)
+    assert t.nodes[Tree.find(t, "/wide").get()?].size == 999u64
+}
+
+test "squarify_invariants" {
+    let weights = [50.0f64, 30.0, 20.0]
+    let rects = squarify(weights, 0.0, 0.0, 100.0, 100.0)
+    assert rects.len() == 3u64
+    let total_area: f64 = 0.0
+    for r in rects { total_area += r.w * r.h }
+    assert (total_area - 10000.0).abs() < 1e-6
+    assert ((rects[0u64].w * rects[0u64].h / (rects[1u64].w * rects[1u64].h)) - 50.0 / 30.0).abs() < 1e-6
+    assert squarify([], 0.0, 0.0, 10.0, 10.0).is_empty()
+    assert squarify([0.0, 0.0], 0.0, 0.0, 10.0, 10.0).is_empty()
+    assert squarify([1.0], 0.0, 0.0, 0.0, 10.0).is_empty()
+    let equal = [1.0f64; 20]
+    let tiles = squarify(equal, 0.0, 0.0, 458.0, 462.0)
+    assert tiles.len() == 20u64
+    for r in tiles {
+        let aspect = r.w.max(r.h) / r.w.min(r.h)
+        assert aspect < 3.0
+    }
+    let segs = segments([1.0, 2.0, 1.0])
+    assert (segs[1u64].span - 180.0).abs() < 1e-9
+    assert ((segs[2u64].start + segs[2u64].span) - 360.0).abs() < 1e-9
+}
+
+test "settings_roundtrip_and_defaults" {
+    let s = Settings.load_text("{}")
+    assert s.show_chart
+    assert s.cache_scans
+    assert !s.recursive_mounts
+    assert s.recents.is_empty()
+    let s = Settings.default()
+    s.push_recent("/a")
+    s.push_recent("/b")
+    s.push_recent("/a")
+    assert s.recents.len() == 2u64
+    assert s.recents[0u64] == "/a"
+    s.add_ignored("/tmp/x")
+    s.add_ignored("/tmp/x")
+    assert s.ignored.len() == 1u64
+    assert Settings.is_ignored(s, "/tmp/x/sub/deep")
+    assert !Settings.is_ignored(s, "/tmp/xy")
+    s.recursive_mounts = true
+    s.show_chart = false
+    s.window_size = .Some(WindowSize { width: 800i32, height: 600i32 })
+    let text = std.json.encode_pretty(s)
+    let loaded = Settings.load_text(text)
+    assert loaded == s
+    let loaded2 = Settings.load_text(
+        "{\"recents\":[\"/z\"],\"ignored\":[\"/q\"],\"recursive_mounts\":true,\"show_chart\":false,\"cache_scans\":false,\"window_size\":{\"width\":640,\"height\":480}}"
+    )
+    assert loaded2.recents.len() == 1u64
+    assert loaded2.recents[0u64] == "/z"
+    assert loaded2.recursive_mounts
+    assert !loaded2.show_chart
+    assert !loaded2.cache_scans
+    assert loaded2.window_size is .Some(ws) && ws.width == 640i32
+}
+
+test "cache_roundtrip_and_deep_chain" {
+    provide { std.sys.Host, fsx.Sys } {
+        let td = std.r#test.TempDir.with_prefix("arbor-cache-")?
+        defer td.close_quiet()
+        let root = td.path()
+        let t = Tree.new_dir(EntryMeta { name: "root", path: root.clone(), is_dir: true, own_size: 4096u64 })
+        let docs = Tree.merge_entries(mut t, [
+            EntryMeta { name: "docs", path: "$root/docs", is_dir: true, own_size: 4096u64 },
+            EntryMeta { name: "b.bin", path: "$root/b.bin", own_size: 200000u64 },
+        ])
+        assert docs == 2u64
+        let docs_idx = Tree.find(t, "$root/docs").get()?
+        let files = Tree.merge_entries(mut t, [
+            EntryMeta { name: "a.txt", path: "$root/docs/a.txt", own_size: 100u64 },
+            EntryMeta { name: "err-dir", path: "$root/docs/err-dir", is_dir: true, error: true, own_size: 4096u64 },
+        ])
+        assert files == 2u64
+        let _ = docs_idx
+        Tree.finalize_from_children(mut t, Tree.find(t, "$root/docs").get()?)
+        Tree.finalize_from_children(mut t, t.root)
+        let data = encode_tree(t, 1000i64, fsx.now_secs())
+        let decoded = decode_tree(data.view_of(), root).get()?
+        assert decoded.tree.nodes[decoded.tree.root].size == 4096u64 + 4096u64 + 100u64 + 4096u64 + 200000u64
+        assert decoded.tree.nodes[decoded.tree.root].items == 1u64 + 3u64 + 1u64
+        assert decoded.tree.nodes[Tree.find(decoded.tree, "$root/docs/err-dir").get()?].error
+        assert decode_tree(data.view_of(), "/other-root").is_none()
+        assert decode_tree([1u8, 2u8, 3u8], root).is_none()
+    }
+}
+
+priv fn collect_scan(root: str, recursive: bool, ignored: Vec<str>) -> Vec<ScanUpdate> needs { std.sys.Host, fsx.Sys, fsx.Wake } {
+    let (out_box, cancel_box) = new_boxes()
+    run_scan(ScanConfig { root: root.clone(), recursive_mounts: recursive, ignored: ignored.clone(), out_box, cancel_box })
+    drain_updates(out_box)
+}
+
+priv fn measured_at(updates: [ScanUpdate], dir: str) -> Option<(u64, u64)> {
+    for u in updates {
+        if u is .DirMeasured { path, size, items, .. } && path == dir {
+            return .Some((size, items))
+        }
+    }
+    .None
+}
+
+priv fn ground_truth(path: str) -> (u64, u64) needs { fsx.Sys } fails { NotFound } {
+    let st = fsx.lstat(path).get()?
+    let own = node_contribution(st.size, st.blocks)
+    if st.is_dir == 0i32 { return (own, 1u64) }
+    let entries = fsx.list(path).get()?
+    let size: u64 = own
+    let items: u64 = 1u64
+    for e in entries {
+        if e.is_symlink { continue }
+        let pair = ground_truth(join_path(path, e.name))?
+        size += pair.0
+        items += pair.1
+    }
+    (size, items)
+}
+
+priv fn pad2(n: u64) -> str { if n < 10u64 { "0${n}" } else { "${n}" } }
+
+priv fn pad3(n: u64) -> str { if n < 10u64 { "00${n}" } else if n < 100u64 { "0${n}" } else { "${n}" } }
+
+priv fn repeat_byte(byte: u8, len: u64) -> Vec<u8> {
+    let v: Vec<u8> = []
+    v.resize_u8(len, byte)
+    v
+}
+
+test "scanner_nested_tree_matches_ground_truth" {
+    provide { std.sys.Host, fsx.Sys, fsx.Wake } {
+        let td = std.r#test.TempDir.with_prefix("arbor-nested-")?
+        defer td.close_quiet()
+        let root = td.path()
+        try { std.sys.Fs.write("$root/a-256B.txt", repeat_byte(120u8, 256u64))? } catch { std.sys.IoError { .. } => {} }
+        try { std.sys.Fs.write("$root/b-4kiB.bin", repeat_byte(121u8, 4096u64))? } catch { std.sys.IoError { .. } => {} }
+        try { std.sys.Fs.make_dir_all("$root/sub")? } catch { std.sys.IoError { .. } => {} }
+        try { std.sys.Fs.write("$root/sub/c-1MiB.bin", repeat_byte(122u8, 1048576u64))? } catch { std.sys.IoError { .. } => {} }
+        try { std.sys.Fs.make_dir_all("$root/empty-dir")? } catch { std.sys.IoError { .. } => {} }
+        let updates = collect_scan(root, false, [])
+        assert updates.len() > 0u64
+        assert is_terminal(updates[updates.len() - 1u64])
+        let got = measured_at(updates, root).get()?
+        let want = ground_truth(root)?
+        assert got == want
+        assert got.1 == 6u64
+    }
+}
+
+test "scanner_hidden_symlinks_and_empty" {
+    provide { std.sys.Host, fsx.Sys, fsx.Wake } {
+        let td = std.r#test.TempDir.with_prefix("arbor-hidden-")?
+        defer td.close_quiet()
+        let root = td.path()
+        try { std.sys.Fs.write("$root/.hidden-file", std.bytes.of_str("abc"))? } catch { std.sys.IoError { .. } => {} }
+        try { std.sys.Fs.make_dir_all("$root/.hidden-dir")? } catch { std.sys.IoError { .. } => {} }
+        try { std.sys.Fs.write("$root/.hidden-dir/x.txt", std.bytes.of_str("def"))? } catch { std.sys.IoError { .. } => {} }
+        try { std.sys.Fs.symlink("real.txt", "$root/link-to-file")? } catch { std.sys.IoError { .. } => {} }
+        try { std.sys.Fs.symlink("..", "$root/.hidden-dir/loop-up")? } catch { std.sys.IoError { .. } => {} }
+        let updates = collect_scan(root, false, [])
+        let measured = measured_at(updates, root).get()?
+        assert measured.1 == 4u64
+        let root_meta = EntryMeta { name: "root", path: root.clone(), is_dir: true }
+        let t = Tree.new_dir(root_meta)
+        for u in updates {
+            if u is .DirListed { .. } || u is .DirListedEmpty || u is .DirMeasured { .. } {
+                let _ = apply_update(mut t, u.clone())
+            }
+        }
+        assert Tree.find(t, "$root/.hidden-file").is_some()
+        assert Tree.find(t, "$root/.hidden-dir/x.txt").is_some()
+        assert Tree.find(t, "$root/link-to-file").is_none()
+    }
+}
+
+test "scanner_ignores_and_invalid_target_and_cancel" {
+    provide { std.sys.Host, fsx.Sys, fsx.Wake } {
+        let td = std.r#test.TempDir.with_prefix("arbor-ign-")?
+        defer td.close_quiet()
+        let root = td.path()
+        try { std.sys.Fs.write("$root/keep.txt", std.bytes.of_str("keep"))? } catch { std.sys.IoError { .. } => {} }
+        try { std.sys.Fs.make_dir_all("$root/ignored-dir")? } catch { std.sys.IoError { .. } => {} }
+        try { std.sys.Fs.write("$root/ignored-dir/drop.bin", repeat_byte(100u8, 4096u64))? } catch { std.sys.IoError { .. } => {} }
+        let updates = collect_scan(root, false, ["$root/ignored-dir"])
+        let measured = measured_at(updates, root).get()?
+        assert measured.1 == 2u64
+        let bad = collect_scan("$root/does-not-exist", false, [])
+        assert bad.len() == 1u64
+        assert bad[0u64] is .Failed { .. }
+        let (out_box, cancel_box) = new_boxes()
+        cancel_scan(cancel_box)
+        run_scan(ScanConfig { root, recursive_mounts: false, ignored: [], out_box, cancel_box })
+        let cancelled = drain_updates(out_box)
+        assert cancelled[cancelled.len() - 1u64] is .Cancelled
+    }
+}
+
+test "scanner_coalesced_stream_replays_to_final_tree" {
+    provide { std.sys.Host, fsx.Sys, fsx.Wake } {
+        let td = std.r#test.TempDir.with_prefix("arbor-coalesce-")?
+        defer td.close_quiet()
+        let root = td.path()
+        for d in 0..20u64 {
+            let dir = "$root/d${pad2(d)}"
+            try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => {} }
+            for f in 0..30u64 {
+                try { std.sys.Fs.write("$dir/f${pad2(f)}.txt", repeat_byte(120u8, 100u64))? } catch { std.sys.IoError { .. } => {} }
+            }
+        }
+        let updates = collect_scan(root, false, [])
+        assert updates[updates.len() - 1u64] is .Finished { .. }
+        let listed_msgs: u64 = 0u64
+        let t: Tree = Tree {}
+        let have_tree = false
+        for u in updates {
+            if u is .DirListed { .. } { listed_msgs += 1u64 }
+            if !have_tree && u is .DirListed { entries } {
+                let first = entries[0u64]
+                t = Tree.new_dir(EntryMeta { name: "root", path: parent_path(first.path), is_dir: true })
+                have_tree = true
+            }
+            if have_tree {
+                let _ = apply_update(mut t, u.clone())
+            }
+        }
+        assert have_tree
+        assert listed_msgs <= 25u64
+        assert Tree.find(t, "$root/d07/f29.txt").is_some()
+        assert t.nodes[t.root].items == ground_truth(root)?.1
+    }
+}
+
+test "trash_recorded_path_and_conservative_restore" {
+    provide { std.sys.Host, fsx.Sys } {
+        let td = std.r#test.TempDir.with_prefix("arbor-trash-")?
+        defer td.close_quiet()
+        let root = td.path()
+        let trash_dir = "$root/.Trash-1000"
+        let original = "$root/victim.txt"
+        try { std.sys.Fs.make_dir_all("$trash_dir/files")? } catch { std.sys.IoError { .. } => {} }
+        try { std.sys.Fs.make_dir_all("$trash_dir/info")? } catch { std.sys.IoError { .. } => {} }
+        try { std.sys.Fs.write("$trash_dir/files/victim.txt", std.bytes.of_str("x"))? } catch { std.sys.IoError { .. } => {} }
+        try { std.sys.Fs.write("$trash_dir/info/victim.txt.trashinfo", std.bytes.of_str("[Trash Info]\nPath=$original\nDeletionDate=2026-01-01T10:00:00\n"))? } catch { std.sys.IoError { .. } => {} }
+        let record = TrashRecord { original: original.clone(), search_dirs: [trash_dir.clone()] }
+        let entry = find_entry(record).get()?
+        assert entry.item_name == "victim.txt"
+        assert recorded_path("[Trash Info]\nPath=/tmp/a%20b/c%25d\n") == "/tmp/a b/c%d"
+        let res = restore(entry, original)
+        assert res.is_ok()
+        assert fsx.lstat(original).is_some()
+        assert fsx.lstat("$trash_dir/files/victim.txt").is_none()
+        assert fsx.lstat("$trash_dir/info/victim.txt.trashinfo").is_none()
+
+        // No overwrite: existing original is never replaced.
+        try { std.sys.Fs.write("$trash_dir/files/f", std.bytes.of_str("trashed"))? } catch { std.sys.IoError { .. } => {} }
+        try { std.sys.Fs.write("$trash_dir/info/f.trashinfo", std.bytes.of_str("[Trash Info]\nPath=$root/existing\n"))? } catch { std.sys.IoError { .. } => {} }
+        try { std.sys.Fs.write("$root/existing", std.bytes.of_str("precious"))? } catch { std.sys.IoError { .. } => {} }
+        let entry2 = find_entry(TrashRecord { original: "$root/existing", search_dirs: [trash_dir.clone()] }).get()?
+        assert restore(entry2, "$root/existing").is_err()
+        let precious = try { std.sys.Fs.read_text("$root/existing")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+        assert precious == "precious"
+    }
+}
