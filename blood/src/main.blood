@@ -5,6 +5,13 @@ namespace arbor
 
 const BLOOD_APP_ID: str = "io.github.hakergeniusz.Arbor-blood"
 const HELP_URL: str = "https://github.com/hakergeniusz/arbor#readme"
+const VERSION_LABEL: str = "51.0.0-beta.3"
+const ISSUES_URL: str = "https://github.com/hakergeniusz/arbor/issues"
+const CREDITS_URL: str = "https://github.com/hakergeniusz/arbor/blob/main/THIRD_PARTY_LICENSES.md"
+const LEGAL_URL: str = "https://github.com/hakergeniusz/arbor/blob/main/LICENSE"
+// Wake tags reserved in the app besides `WAKE_SCAN` (1) from the scanner.
+priv const WAKE_ROW_MENU: u32 = 2u32
+priv const WAKE_STARTUP: u32 = 3u32
 
 const MENU_ITEMS: [adw.app.MenuItem; 6] = [
     adw.app.MenuItem { label: "Scan Folder…", action: "scan_folder", accel: "<Control>o" },
@@ -77,6 +84,13 @@ pub enum Msg {
     ScanPath { path: str }
     RowClick { path: str, is_dir: bool }
     ToggleExpand { path: str }
+    MoveSelection { delta: i64 }
+    ActivateSelected
+    OpenRowMenu
+    CopyVersion
+    CrumbNavigate { path: str }
+    RowMenuWake
+    StartupWake
     NavigateUp
     SelectRow { path: str }
     SortBy { key: u8 }
@@ -206,8 +220,9 @@ priv fn sort_children(s: State, kids: Vec<u64>) -> Vec<u64> {
         if a >= s.tree.nodes.len() || b >= s.tree.nodes.len() { return .Equal }
         let na = s.tree.nodes[a].name.clone()
         let nb = s.tree.nodes[b].name.clone()
-        let ord = if s.sort_key == 0u8 {
-            if na < nb { std.Ordering.Less } else if na > nb { std.Ordering.Greater } else { std.Ordering.Equal }
+        let tie = compare_folder_names(na, nb)
+        let primary = if s.sort_key == 0u8 {
+            tie
         } else if s.sort_key == 1u8 {
             let sa = s.tree.nodes[a].size
             let sb = s.tree.nodes[b].size
@@ -223,9 +238,10 @@ priv fn sort_children(s: State, kids: Vec<u64>) -> Vec<u64> {
             let vb = match mb { .Some(v) => v, .None => -1i64 }
             if va < vb { std.Ordering.Less } else if va > vb { std.Ordering.Greater } else { std.Ordering.Equal }
         };
-        if s.sort_desc {
-            if ord == .Less { std.Ordering.Greater } else if ord == .Greater { std.Ordering.Less } else { std.Ordering.Equal }
-        } else { ord }
+        let ord = if s.sort_desc {
+            if primary == .Less { std.Ordering.Greater } else if primary == .Greater { std.Ordering.Less } else { std.Ordering.Equal }
+        } else { primary };
+        if ord == .Equal { tie } else { ord }
     }
     out
 }
@@ -699,8 +715,139 @@ priv fn select_row(mut s: State, path: str) {
     if s.chart_mode == 1u8 { build_canvas(mut s) }
 }
 
+priv fn activate_row(mut s: State, path: str, is_dir: bool, mut cmds: adw.app.Cmds<Msg>)
+    needs { fsx.Sys, fsx.Wake, gioextra.Sys, std.sys.Env, std.sys.Fs } {
+    if is_dir {
+        s.current = path.clone()
+        s.selected_path = ""
+        if s.root.is_empty() {
+            start_scan(mut s, path, true, mut cmds)
+        } else {
+            select_largest(mut s)
+            build_rows(mut s)
+            build_canvas(mut s)
+        }
+    } else {
+        select_row(mut s, path)
+    }
+}
+
+priv fn move_selection(mut s: State, delta: i64) {
+    let candidates: Vec<u64> = []
+    let i: u64 = 0u64
+    while i < s.rows.len() {
+        if !s.rows[i].is_location { candidates.push(i) }
+        i += 1u64
+    }
+    if candidates.is_empty() { return }
+    let cur: i64 = -1i64
+    let ci: u64 = 0u64
+    while ci < candidates.len() {
+        if s.rows[candidates[ci]].path == s.selected_path { cur = ci.to_i64(); break }
+        ci += 1u64
+    }
+    let next = step_index(cur, delta, candidates.len())
+    if next < 0i64 { return }
+    s.selected_path = s.rows[candidates[next.to_u64()]].path.clone()
+    if s.chart_mode == 1u8 { build_canvas(mut s) }
+}
+
+priv fn activate_selected(mut s: State, mut cmds: adw.app.Cmds<Msg>)
+    needs { fsx.Sys, fsx.Wake, gioextra.Sys, std.sys.Env, std.sys.Fs } {
+    if s.selected_path.is_empty() { return }
+    let i: u64 = 0u64
+    while i < s.rows.len() {
+        if s.rows[i].path == s.selected_path {
+            if s.rows[i].is_location {
+                // Activating the pinned location row goes to its parent.
+                if s.current != s.root && !s.root.is_empty() {
+                    s.current = parent_path(s.current)
+                    if !path_starts_with(s.current, s.root) { s.current = s.root.clone() }
+                    s.selected_path = ""
+                    select_largest(mut s)
+                    build_rows(mut s)
+                    build_canvas(mut s)
+                }
+            } else {
+                activate_row(mut s, s.rows[i].path.clone(), s.rows[i].is_dir, mut cmds)
+            }
+            return
+        }
+        i += 1u64
+    }
+}
+
+priv fn crumb_label(s: State, path: str) -> str {
+    if path == "/" { return "/" }
+    short_name(display_name(s, path))
+}
+
+priv fn open_selected(mut s: State, mut cmds: adw.app.Cmds<Msg>) needs { gioextra.Sys } {
+    if !s.selected_path.is_empty() {
+        let ok = gioextra.open_uri("file://${s.selected_path}")
+        if !ok { cmds.toast("Failed to open file", 3u32) }
+    }
+}
+
+priv fn copy_selected(mut s: State, mut cmds: adw.app.Cmds<Msg>) needs { gioextra.Sys } {
+    if !s.selected_path.is_empty() {
+        let _ = gioextra.clipboard_set_text(s.selected_path)
+        cmds.toast("Copied to clipboard", 2u32)
+    }
+}
+
+priv fn ask_trash(mut s: State, mut cmds: adw.app.Cmds<Msg>) needs { fsx.Sys } {
+    if !s.selected_path.is_empty() {
+        let kind = if fsx.lstat(s.selected_path) is .Some(st) { if st.is_dir != 0i32 { "folder" } else { "file" } } else { "item" }
+        cmds.alert(adw.app.AlertOptions {
+            heading: "Move ${kind} to Trash?",
+            body: "${s.selected_path}\n\nThe item will be moved to the Trash and can be restored from there.",
+            cancel_label: "Cancel",
+            confirm_label: "Move to Trash",
+            appearance: .Destructive,
+        }, .ConfirmTrash)
+    }
+}
+
+/// Navigate to a breadcrumb segment: inside the scanned tree it re-centers the
+/// list, above the scan root it starts a fresh scan of that folder.
+priv fn navigate_crumb(mut s: State, path: str, mut cmds: adw.app.Cmds<Msg>)
+    needs { fsx.Sys, fsx.Wake, gioextra.Sys, std.sys.Env, std.sys.Fs } {
+    if path == s.current || path.is_empty() { return }
+    if !s.root.is_empty() && path_starts_with(path, s.root) && Tree.find(s.tree, path).is_some() {
+        s.current = path.clone()
+        s.selected_path = ""
+        select_largest(mut s)
+        build_rows(mut s)
+        build_canvas(mut s)
+    } else {
+        start_scan(mut s, path, true, mut cmds)
+    }
+}
+
+/// Apply the choice delivered by the right-click row context menu
+/// ("action\npath", see `gioextra.take_row_action`).
+priv fn handle_row_action(mut s: State, mut cmds: adw.app.Cmds<Msg>)
+    needs { fsx.Sys, gioextra.Sys } {
+    match gioextra.take_row_action() {
+        .Some(text) => {
+            let nl = text.find("\n") ?? text.len()
+            let action = text[0u64..nl].clone()
+            let path = if nl < text.len() { text[nl + 1u64..text.len()].clone() } else { "" }
+            if path.is_empty() { return }
+            s.selected_path = path
+            if action == "open" { open_selected(mut s, mut cmds) }
+            else if action == "copy" { copy_selected(mut s, mut cmds) }
+            else if action == "trash" { ask_trash(mut s, mut cmds) }
+        }
+        .None => ()
+    }
+}
+
 pub fn draw(s: State, mut v: adw.app.View<Msg>) {
     v.on_wake(WAKE_SCAN, { _ => .ScanWake })
+    v.on_wake(WAKE_ROW_MENU, { _ => .RowMenuWake })
+    v.on_wake(WAKE_STARTUP, { _ => .StartupWake })
     v.on_file_result("scan", { r => .FileDone { tag: "scan", res: r.clone() } })
     v.on_file_result("ignore", { r => .FileDone { tag: "ignore", res: r.clone() } })
     v.shortcut("scan", "<Control>o", .Menu { action: "scan_folder" })
@@ -709,6 +856,16 @@ pub fn draw(s: State, mut v: adw.app.View<Msg>) {
     v.shortcut("shortcuts", "<Control>question", .Menu { action: "shortcuts" })
     v.shortcut("help", "F1", .Menu { action: "help" })
     v.shortcut("quit", "<Control>q", .Quit)
+    v.shortcut("open_sel", "<Control>Return", .OpenSelected)
+    v.shortcut("copy_sel", "<Control>c", .CopySelected)
+    v.shortcut("trash_sel", "<Control>Delete", .AskTrash)
+    v.shortcut("nav_up", "Up", .MoveSelection { delta: -1i64 })
+    v.shortcut("nav_down", "Down", .MoveSelection { delta: 1i64 })
+    v.shortcut("activate", "Return", .ActivateSelected)
+    v.shortcut("activate_space", "space", .ActivateSelected)
+    v.shortcut("back_esc", "Escape", .Back)
+    v.shortcut("item_menu", "<Shift>F10", .OpenRowMenu)
+    v.shortcut("item_menu_key", "Menu", .OpenRowMenu)
 
     if s.view == 2u8 {
         v.toolbar_view("prefs_tv", "Preferences", "Arbor") { mut v =>
@@ -761,6 +918,21 @@ pub fn draw(s: State, mut v: adw.app.View<Msg>) {
                     v.kv_row("Ctrl+R", "Refresh Current Location", "Ctrl+R")
                 }
                 v.css("boxed-list")
+                v.heading("Item Actions")
+                v.listbox_static("shortcuts_actions", .None) { mut v =>
+                    v.kv_row("Ctrl+Enter", "Open Selected Item", "Ctrl+Enter")
+                    v.kv_row("Ctrl+C", "Copy Path to Clipboard", "Ctrl+C")
+                    v.kv_row("Ctrl+Delete", "Move Selected Item to Trash", "Ctrl+Delete")
+                }
+                v.css("boxed-list")
+                v.heading("Navigation")
+                v.listbox_static("shortcuts_navigation", .None) { mut v =>
+                    v.kv_row("Escape", "Go Back", "Escape")
+                    v.kv_row("↑/↓", "Move Selection", "Up / Down")
+                    v.kv_row("Enter/Space", "Activate Selected Row", "Return / space")
+                    v.kv_row("Shift+F10", "Open Item Context Menu", "Shift+F10 / Menu")
+                }
+                v.css("boxed-list")
             }
             v.margin_all(24i32)
         }
@@ -774,11 +946,15 @@ pub fn draw(s: State, mut v: adw.app.View<Msg>) {
                     v.image("about_icon", BLOOD_APP_ID.clone(), 96i32)
                     v.heading("Arbor")
                     v.caption("See where your disk space grows")
-                    v.caption("Version 51.0.0-beta.3 (Blood beta)")
+                    v.button("about_version", "Version ${VERSION_LABEL} (Blood beta)", .CopyVersion)
+                    v.css("pill")
                     v.caption("MITNC-1.0 Blood fork; original MIT notices preserved")
                 }
                 v.listbox_static("about_list", .None) { mut v =>
                     v.action_row("about_website", "Website", HELP_URL.clone(), .Menu { action: "help" })
+                    v.action_row("about_issues", "Report an Issue", ISSUES_URL.clone(), .Menu { action: "issues" })
+                    v.action_row("about_credits", "Credits", "Third-party licenses", .Menu { action: "credits" })
+                    v.action_row("about_legal", "Legal", "License and notices", .Menu { action: "legal" })
                     v.action_row("about_dev", "Developer", "hakergeniusz", .Noop)
                 }
                 v.css("boxed-list")
@@ -882,9 +1058,30 @@ pub fn draw(s: State, mut v: adw.app.View<Msg>) {
         return
     }
 
-    let title = display_name(s, s.current)
-    v.toolbar_view("result_tv", title, s.current) { mut v =>
+    v.toolbar_view("result_tv", "", "") { mut v =>
         v.header_button_start("back_btn", "go-previous-symbolic", "Back", .Back)
+        // Location breadcrumb: every segment is a button that navigates there.
+        let crumbs = breadcrumb_paths(s.current.clone())
+        v.header_start { mut v =>
+            v.hbox("crumbs", 2i32) { mut v =>
+                let ci: u64 = 0u64
+                while ci < crumbs.len() {
+                    let cp = crumbs[ci].clone()
+                    if ci > 0u64 {
+                        v.label("crumb_sep_${ci}", "›")
+                        v.css("dim-label")
+                    }
+                    v.button("crumb_${ci}", crumb_label(s, cp), .CrumbNavigate { path: cp.clone() })
+                    v.css("flat")
+                    v.css("pill")
+                    v.css("row-name")
+                    if cp == s.current { v.css("suggested-action") }
+                    v.tooltip(cp)
+                    ci += 1u64
+                }
+            }
+            v.hexpand(true)
+        }
         v.header_button_end("rescan_btn", "view-refresh-symbolic", "Refresh", .Rescan)
         v.vbox("result_body", 6i32) { mut v =>
             v.label("infobar_lbl", "Files may take more space than shown")
@@ -915,11 +1112,6 @@ pub fn draw(s: State, mut v: adw.app.View<Msg>) {
                         v.size_request(70i32, -1i32)
                     }
                     if !s.selected_path.is_empty() {
-                        v.hbox("actions", 6i32) { mut v =>
-                            v.pill("Open Externally", .OpenSelected)
-                            v.pill("Copy Path", .CopySelected)
-                            v.danger_pill("Move to Trash", .AskTrash)
-                        }
                         v.caption(s.selected_path.clone())
                     }
                     if !s.undo_original.is_empty() {
@@ -967,7 +1159,6 @@ pub fn draw(s: State, mut v: adw.app.View<Msg>) {
                                         v.css("hue_${r.hue}")
                                         if r.error { v.css("error-text") }
                                         v.hexpand(true)
-                                        v.tooltip(r.path.clone())
                                         v.label("sz_${i}", r.size_label.clone())
                                         v.css("dim-label")
                                         v.size_request(74i32, -1i32)
@@ -978,6 +1169,9 @@ pub fn draw(s: State, mut v: adw.app.View<Msg>) {
                                         v.css("dim-label")
                                         v.size_request(70i32, -1i32)
                                     }
+                                    // Right-click menu target: the shim reads this class + tooltip.
+                                    v.tooltip(r.path.clone())
+                                    if !r.is_location && !r.path.is_empty() { v.css("arbor-row") }
                                     i += 1u64
                                 }
                             }
@@ -1016,25 +1210,17 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: adw.app.Cmds<Msg>)
     needs { fsx.Sys, fsx.Wake, gioextra.Sys, std.sys.Env, std.sys.Fs } {
     match move msg {
         .ScanPath { path } => { start_scan(mut s, path, true, mut cmds) }
-        .RowClick { path, is_dir } => {
-            if is_dir && !is_expanded(s, path) {
-                s.current = path.clone()
-                s.selected_path = ""
-                if s.root.is_empty() { start_scan(mut s, path, true, mut cmds) }
-                else {
-                    select_largest(mut s)
-                    build_rows(mut s)
-                    build_canvas(mut s)
-                }
-            } else if is_dir {
-                s.current = path.clone()
-                s.selected_path = ""
-                select_largest(mut s)
-                build_rows(mut s)
-                build_canvas(mut s)
-            } else {
-                select_row(mut s, path)
+        .RowClick { path, is_dir } => activate_row(mut s, path, is_dir, mut cmds)
+        .MoveSelection { delta } => move_selection(mut s, delta)
+        .ActivateSelected => activate_selected(mut s, mut cmds)
+        .OpenRowMenu => {
+            if !s.selected_path.is_empty() {
+                let _ = gioextra.show_row_menu_for_path(s.selected_path.clone())
             }
+        }
+        .CopyVersion => {
+            let _ = gioextra.clipboard_set_text(VERSION_LABEL)
+            cmds.toast("Copied to clipboard", 2u32)
         }
         .ToggleExpand { path } => {
             let kept: Vec<str> = []
@@ -1086,30 +1272,11 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: adw.app.Cmds<Msg>)
             if !s.root.is_empty() { start_scan(mut s, s.root.clone(), false, mut cmds) }
         }
         .Home => s.view = 0u8
-        .OpenSelected => {
-            if !s.selected_path.is_empty() {
-                let ok = gioextra.open_uri("file://${s.selected_path}")
-                if !ok { cmds.toast("Failed to open file", 3u32) }
-            }
-        }
-        .CopySelected => {
-            if !s.selected_path.is_empty() {
-                let _ = gioextra.clipboard_set_text(s.selected_path.clone())
-                cmds.toast("Copied to clipboard", 2u32)
-            }
-        }
-        .AskTrash => {
-            if !s.selected_path.is_empty() {
-                let kind = if fsx.lstat(s.selected_path) is .Some(st) { if st.is_dir != 0i32 { "folder" } else { "file" } } else { "item" }
-                cmds.alert(adw.app.AlertOptions {
-                    heading: "Move ${kind} to Trash?",
-                    body: "${s.selected_path}\n\nThe item will be moved to the Trash and can be restored from there.",
-                    cancel_label: "Cancel",
-                    confirm_label: "Move to Trash",
-                    appearance: .Destructive,
-                }, .ConfirmTrash)
-            }
-        }
+        .OpenSelected => open_selected(mut s, mut cmds)
+        .CopySelected => copy_selected(mut s, mut cmds)
+        .AskTrash => ask_trash(mut s, mut cmds)
+        .CrumbNavigate { path } => navigate_crumb(mut s, path, mut cmds)
+        .RowMenuWake => handle_row_action(mut s, mut cmds)
         .ConfirmTrash => {
             if !s.selected_path.is_empty() {
                 let path = s.selected_path.clone()
@@ -1190,6 +1357,12 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: adw.app.Cmds<Msg>)
                 let _ = gioextra.open_uri(HELP_URL)
             } else if action == "about" {
                 s.view = 4u8
+            } else if action == "issues" {
+                let _ = gioextra.open_uri(ISSUES_URL)
+            } else if action == "credits" {
+                let _ = gioextra.open_uri(CREDITS_URL)
+            } else if action == "legal" {
+                let _ = gioextra.open_uri(LEGAL_URL)
             }
         }
         .FileDone { tag, res } => {
@@ -1216,7 +1389,10 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: adw.app.Cmds<Msg>)
                 start_scan(mut s, path, true, mut cmds)
             }
         }
-        .ScanWake => {
+        .ScanWake => poll_scan(mut s, mut cmds)
+        .StartupWake => {
+            // The window exists now: attach the right-click row menu.
+            let _ = gioextra.install_row_menu(WAKE_ROW_MENU)
             if !s.initial_path.is_empty() {
                 let p = s.initial_path.clone()
                 s.initial_path = ""
@@ -1227,8 +1403,6 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: adw.app.Cmds<Msg>)
                 } else {
                     cmds.toast("“${p}” is not a valid folder", 3u32)
                 }
-            } else {
-                poll_scan(mut s, mut cmds)
             }
         }
         .CancelScan => cancel_running_scan(mut s)
@@ -1258,9 +1432,22 @@ pub fn main() -> u8 needs { std.sys.Host } fails { gobject.GError } {
             height: win_h,
             css: APP_CSS,
         }
-        if !st.initial_path.is_empty() {
-            fsx.wake_main(WAKE_SCAN, 0i64)
+        fsx.wake_main(WAKE_STARTUP, 0i64)
+        let rc = adw.app.launch_with(cfg, st, draw, on)?
+        // Persist the size the window had when it closed (recorded by gioextra).
+        match gioextra.window_last_size() {
+            .Some((w, h)) => {
+                if w >= 360i32 && h >= 280i32 {
+                    let cur = load_settings()
+                    cur.window_size = .Some(WindowSize { width: w, height: h })
+                    match Settings.default_path() {
+                        .Some(p) => { let _ = cur.save_to(p) }
+                        .None => ()
+                    }
+                }
+            }
+            .None => ()
         }
-        adw.app.launch_with(cfg, st, draw, on)?
+        rc
     }
 }
