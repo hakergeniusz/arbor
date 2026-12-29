@@ -28,6 +28,7 @@ pub extern service Sys {
     fn free_strv(raw: u64) = "blood_gioextra_free_strv"
     fn install_row_menu(wake_tag: u32) -> i32 = "blood_gioextra_install_row_menu"
     fn show_row_menu_for_path(path: std.ffi.CStr) -> i32 = "blood_gioextra_show_row_menu_for_path"
+    fn popup_main_menu() -> i32 = "blood_gioextra_popup_main_menu"
     fn take_row_action(out: [u8]) -> i64 = "blood_gioextra_take_row_action"
     fn window_last_width() -> i32 = "blood_gioextra_window_last_width"
     fn window_last_height() -> i32 = "blood_gioextra_window_last_height"
@@ -118,6 +119,11 @@ pub fn install_row_menu(wake_tag: u32) -> bool needs { Sys } {
 /// Open the item context menu for `path` from the keyboard (Shift+F10/Menu).
 pub fn show_row_menu_for_path(path: str) -> bool needs { Sys } {
     provide { std.mem.Arena } { Sys.show_row_menu_for_path(to_cstr(path)) != 0i32 }
+}
+
+/// Open the start-page Main Menu button (F10 keyboard path).
+pub fn popup_main_menu() -> bool needs { Sys } {
+    Sys.popup_main_menu() != 0i32
 }
 
 /// Take the queued context-menu choice as "action\npath" (one shot).
