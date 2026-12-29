@@ -29,6 +29,8 @@ pub extern service Sys {
     fn install_row_menu(wake_tag: u32) -> i32 = "blood_gioextra_install_row_menu"
     fn show_row_menu_for_path(path: std.ffi.CStr) -> i32 = "blood_gioextra_show_row_menu_for_path"
     fn popup_main_menu() -> i32 = "blood_gioextra_popup_main_menu"
+    fn install_chart_gestures(wake_tag: u32) -> i32 = "blood_gioextra_install_chart_gestures"
+    fn take_chart_click(mut x: f64, mut y: f64, mut w: i32, mut h: i32, mut n: i32) -> i32 = "blood_gioextra_take_chart_click"
     fn take_row_action(out: [u8]) -> i64 = "blood_gioextra_take_row_action"
     fn window_last_width() -> i32 = "blood_gioextra_window_last_width"
     fn window_last_height() -> i32 = "blood_gioextra_window_last_height"
@@ -124,6 +126,23 @@ pub fn show_row_menu_for_path(path: str) -> bool needs { Sys } {
 /// Open the start-page Main Menu button (F10 keyboard path).
 pub fn popup_main_menu() -> bool needs { Sys } {
     Sys.popup_main_menu() != 0i32
+}
+
+/// Attach the treemap pointer gesture to the chart canvas and wake `wake_tag`
+/// with click coordinates (x, y, widget_width, widget_height, n_press).
+pub fn install_chart_gestures(wake_tag: u32) -> bool needs { Sys } {
+    Sys.install_chart_gestures(wake_tag) != 0i32
+}
+
+/// Take the latest canvas click as (x, y, width, height, presses).
+pub fn take_chart_click() -> Option<(f64, f64, i32, i32, i32)> needs { Sys } {
+    let x = 0.0f64
+    let y = 0.0f64
+    let w = 0i32
+    let h = 0i32
+    let n = 0i32
+    if Sys.take_chart_click(mut x, mut y, mut w, mut h, mut n) == 0i32 { return .None }
+    .Some((x, y, w, h, n))
 }
 
 /// Take the queued context-menu choice as "action\npath" (one shot).

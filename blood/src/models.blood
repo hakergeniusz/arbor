@@ -309,6 +309,11 @@ pub fn compare_folder_names(a: str, b: str) -> Ordering {
     .Equal
 }
 
+/// True when a canvas point lies inside an axis-aligned rectangle.
+pub fn point_in_rect(px: f64, py: f64, rx: f64, ry: f64, rw: f64, rh: f64) -> bool {
+    px >= rx && px <= rx + rw && py >= ry && py <= ry + rh
+}
+
 /// Step a selection index by delta, clamping to [0, count-1]; -1 when empty.
 pub fn step_index(current: i64, delta: i64, count: u64) -> i64 {
     if count == 0u64 { return -1i64 }

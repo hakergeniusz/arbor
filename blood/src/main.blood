@@ -12,6 +12,7 @@ const LEGAL_URL: str = "https://github.com/hakergeniusz/arbor/blob/main/LICENSE"
 // Wake tags reserved in the app besides `WAKE_SCAN` (1) from the scanner.
 priv const WAKE_ROW_MENU: u32 = 2u32
 priv const WAKE_STARTUP: u32 = 3u32
+priv const WAKE_CHART_CLICK: u32 = 4u32
 
 const MENU_ITEMS: [adw.app.MenuItem; 6] = [
     adw.app.MenuItem { label: "Scan Folder…", action: "scan_folder", accel: "<Control>o" },
@@ -42,6 +43,15 @@ pub struct Row {
     pub percent_label: str = ""
     pub hue: u8 = 0u8
     pub error: bool = false
+}
+
+pub struct TreeHit {
+    pub path: str = ""
+    pub is_dir: bool = false
+    pub x: f64 = 0.0f64
+    pub y: f64 = 0.0f64
+    pub w: f64 = 0.0f64
+    pub h: f64 = 0.0f64
 }
 
 pub struct State {
@@ -91,6 +101,7 @@ pub enum Msg {
     CopyVersion
     CrumbNavigate { path: str }
     RowMenuWake
+    ChartClickWake
     StartupWake
     NavigateUp
     SelectRow { path: str }
@@ -425,6 +436,77 @@ priv fn draw_treemap_node(s: State, mut d: gtk.CanvasDraw, node: u64, names: [st
             }
         }
         i += 1u64
+    }
+}
+
+priv fn collect_treemap_hits(s: State, node: u64, x: f64, y: f64, w: f64, h: f64, depth: u64, mut hits: Vec<TreeHit>) {
+    if node >= s.tree.nodes.len() || depth > 3u64 || w < 3.0 || h < 3.0 { return }
+    let kids = sort_children(s, s.tree.nodes[node].children.clone())
+    if kids.is_empty() { return }
+    let total = s.tree.nodes[node].size
+    if total == 0u64 { return }
+    let weights: Vec<f64> = []
+    let kept: Vec<u64> = []
+    for ci in kids {
+        if ci < s.tree.nodes.len() && s.tree.nodes[ci].size > 0u64 {
+            weights.push(s.tree.nodes[ci].size.to_f64())
+            kept.push(ci)
+        }
+    }
+    if weights.is_empty() { return }
+    let rects = squarify(weights.view_of(), x, y, w, h)
+    let i: u64 = 0u64
+    while i < rects.len() && i < kept.len() {
+        let r = rects[i]
+        let ci = kept[i]
+        if r.w >= 1.2 && r.h >= 1.2 {
+            hits.push(TreeHit {
+                path: s.tree.nodes[ci].path.clone(),
+                is_dir: s.tree.nodes[ci].is_dir,
+                x: r.x, y: r.y, w: r.w, h: r.h,
+            })
+            if depth < 3u64 && s.tree.nodes[ci].is_dir && r.w > 14.0 && r.h > 14.0 {
+                if !s.tree.nodes[ci].children.is_empty() {
+                    collect_treemap_hits(s, ci, r.x + 2.0, r.y + 2.0, r.w - 4.0, r.h - 4.0, depth + 1u64, mut hits)
+                }
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn handle_chart_click(mut s: State) needs { fsx.Sys, gioextra.Sys } {
+    if s.view != 1u8 || s.chart_mode != 1u8 { return }
+    match gioextra.take_chart_click() {
+        .Some((x, y, w, h, presses)) => {
+            let sx = if w > 0i32 { x * 360.0f64 / w.to_f64() } else { x }
+            let sy = if h > 0i32 { y * 360.0f64 / h.to_f64() } else { y }
+            let idx = Tree.find(s.tree, s.current) ?? return
+            let src = Tree.find(s.tree, s.selected_path) ?? idx
+            let src_node = if src < s.tree.nodes.len() && s.tree.nodes[src].is_dir { src } else { idx }
+            let hits: Vec<TreeHit> = []
+            collect_treemap_hits(s, src_node, 4.0, 4.0, 352.0, 352.0, 0u64, mut hits)
+            let i = hits.len()
+            while i > 0u64 {
+                i -= 1u64
+                let hit = hits[i]
+                if point_in_rect(sx, sy, hit.x, hit.y, hit.w, hit.h) {
+                    if presses >= 2i32 {
+                        if hit.is_dir {
+                            s.current = hit.path.clone()
+                            s.selected_path = ""
+                            select_largest(mut s)
+                            build_rows(mut s)
+                            build_canvas(mut s)
+                        }
+                    } else {
+                        select_row(mut s, hit.path.clone())
+                    }
+                    return
+                }
+            }
+        }
+        .None => ()
     }
 }
 
@@ -854,6 +936,7 @@ pub fn draw(s: State, mut v: adw.app.View<Msg>) {
     v.on_wake(WAKE_SCAN, { _ => .ScanWake })
     v.on_wake(WAKE_ROW_MENU, { _ => .RowMenuWake })
     v.on_wake(WAKE_STARTUP, { _ => .StartupWake })
+    v.on_wake(WAKE_CHART_CLICK, { _ => .ChartClickWake })
     v.on_file_result("scan", { r => .FileDone { tag: "scan", res: r.clone() } })
     v.on_file_result("ignore", { r => .FileDone { tag: "ignore", res: r.clone() } })
     v.shortcut("scan", "<Control>o", .Menu { action: "scan_folder" })
@@ -1196,6 +1279,7 @@ pub fn draw(s: State, mut v: adw.app.View<Msg>) {
                             v.expand(.Vertical)
                         } else {
                             v.canvas("chart_canvas", 360i32, 360i32, s.canvas_cmds.view_of(), s.canvas_rev)
+                            v.css("arbor-chart")
                         }
                         v.hbox("chart_toggles", 4i32) { mut v =>
                             v.pill("Rings Chart", .SetChart { mode: 0u8 })
@@ -1288,6 +1372,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: adw.app.Cmds<Msg>)
         .AskTrash => ask_trash(mut s, mut cmds)
         .CrumbNavigate { path } => navigate_crumb(mut s, path, mut cmds)
         .RowMenuWake => handle_row_action(mut s, mut cmds)
+        .ChartClickWake => handle_chart_click(mut s)
         .ConfirmTrash => {
             if !s.selected_path.is_empty() {
                 let path = s.selected_path.clone()
@@ -1402,8 +1487,10 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: adw.app.Cmds<Msg>)
         }
         .ScanWake => poll_scan(mut s, mut cmds)
         .StartupWake => {
-            // The window exists now: attach the right-click row menu.
+            // The window exists now: attach the right-click row menu and
+            // the treemap pointer gesture.
             let _ = gioextra.install_row_menu(WAKE_ROW_MENU)
+            let _ = gioextra.install_chart_gestures(WAKE_CHART_CLICK)
             if !s.initial_path.is_empty() {
                 let p = s.initial_path.clone()
                 s.initial_path = ""

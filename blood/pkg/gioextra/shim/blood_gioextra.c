@@ -67,6 +67,7 @@ extern GtkWidget *gtk_widget_get_parent(GtkWidget *widget);
 extern GtkWidget *gtk_widget_get_first_child(GtkWidget *widget);
 extern GtkWidget *gtk_widget_get_next_sibling(GtkWidget *widget);
 extern void gtk_menu_button_popup(void *menu_button);
+extern unsigned int g_timeout_add(unsigned int interval, int (*function)(void *), void *data);
 extern gboolean gtk_widget_has_css_class(GtkWidget *widget, const char *name);
 extern void gtk_widget_add_css_class(GtkWidget *widget, const char *name);
 extern char *gtk_widget_get_tooltip_text(GtkWidget *widget);
@@ -213,6 +214,15 @@ static uint32_t g_wake_tag = 0;
 static int g_menu_installed = 0;
 static GtkPopover *g_menu_popover = NULL;
 static GtkWidget *g_main_window = NULL;
+static GtkWidget *g_chart_widget = NULL;
+static uint32_t g_chart_wake_tag = 0;
+static int g_chart_timer_started = 0;
+static double g_click_x = 0.0;
+static double g_click_y = 0.0;
+static int32_t g_click_w = 0;
+static int32_t g_click_h = 0;
+static int32_t g_click_n = 0;
+static int g_click_ready = 0;
 static int32_t g_last_width = 0;
 static int32_t g_last_height = 0;
 
@@ -370,6 +380,60 @@ static GtkWidget *find_widget_css(GtkWidget *root, const char *css_class) {
         child = gtk_widget_get_next_sibling(child);
     }
     return NULL;
+}
+
+static void on_chart_pressed(void *gesture, int n_press, double x, double y, void *user_data) {
+    (void)gesture;
+    GtkWidget *chart = (GtkWidget *)user_data;
+    if (!chart) return;
+    g_click_x = x;
+    g_click_y = y;
+    g_click_w = (int32_t)gtk_widget_get_width(chart);
+    g_click_h = (int32_t)gtk_widget_get_height(chart);
+    g_click_n = (int32_t)n_press;
+    g_click_ready = 1;
+    if (g_chart_wake_tag != 0) (void)blood_gobj_idle_wake(g_chart_wake_tag, 0);
+}
+
+static int ensure_chart_gesture_cb(void *data) {
+    (void)data;
+    if (!g_main_window) return 1;
+    GtkWidget *chart = find_widget_css(g_main_window, "arbor-chart");
+    if (!chart) {
+        g_chart_widget = NULL;
+        return 1;
+    }
+    if (chart == g_chart_widget) return 1;
+    g_chart_widget = chart;
+    GtkGesture *gesture = gtk_gesture_click_new();
+    if (gesture) {
+        gtk_gesture_single_set_button(gesture, 1);
+        gtk_event_controller_set_propagation_phase((GtkEventController *)gesture, 1); // CAPTURE
+        g_signal_connect_data(gesture, "pressed", (void (*)(void))on_chart_pressed, chart, NULL, 0);
+        gtk_widget_add_controller(chart, (GtkEventController *)gesture);
+    }
+    return 1;
+}
+
+int32_t blood_gioextra_install_chart_gestures(uint32_t wake_tag) {
+    g_chart_wake_tag = wake_tag;
+    if (!g_chart_timer_started) {
+        g_chart_timer_started = 1;
+        (void)g_timeout_add(250u, ensure_chart_gesture_cb, NULL);
+    }
+    (void)ensure_chart_gesture_cb(NULL);
+    return 1;
+}
+
+int32_t blood_gioextra_take_chart_click(double *x, double *y, int32_t *w, int32_t *h, int32_t *n) {
+    if (!g_click_ready || !x || !y || !w || !h || !n) return 0;
+    *x = g_click_x;
+    *y = g_click_y;
+    *w = g_click_w;
+    *h = g_click_h;
+    *n = g_click_n;
+    g_click_ready = 0;
+    return 1;
 }
 
 int32_t blood_gioextra_popup_main_menu(void) {
