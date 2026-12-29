@@ -79,7 +79,7 @@ tools/          Team A's observation harness (not used by the implementation)
 - `IMPLEMENTATION_NOTES.md` — decisions, GTK pitfalls, harness notes
 - `THIRD_PARTY_LICENSES.md` — dependency license audit (permissive only)
 - `CONTRIBUTING.md` — clean-room rules and development workflow
-- `LICENSE` — MITNC-1.0 for the Blood rewrite fork; original MIT and `blood-gtk` MIT notices preserved in `NOTICE` and `LICENSES/`
+- `LICENSE` — MIT
 
 ## Provenance statement
 
