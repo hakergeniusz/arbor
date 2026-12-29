@@ -387,3 +387,11 @@ test "clean_recents_removes_home_and_mount_roots" {
     assert s.recents[0u64] == "/home/me/projects"
     assert !s.clean_recents("/home/me", ["/mnt/data"])
 }
+
+
+test "point_in_rect_bounds" {
+    assert point_in_rect(5.0f64, 5.0f64, 0.0f64, 0.0f64, 10.0f64, 10.0f64)
+    assert point_in_rect(0.0f64, 10.0f64, 0.0f64, 0.0f64, 10.0f64, 10.0f64)
+    assert !point_in_rect(10.1f64, 5.0f64, 0.0f64, 0.0f64, 10.0f64, 10.0f64)
+    assert !point_in_rect(5.0f64, -0.1f64, 0.0f64, 0.0f64, 10.0f64, 10.0f64)
+}
