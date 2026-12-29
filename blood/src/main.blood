@@ -165,6 +165,11 @@ pub fn State.init() -> State needs { std.sys.Env, std.sys.Fs, fsx.Sys } {
     }
     st.home = home_path() ?? ""
     st.mounts = list_mounts()
+    let mount_roots: Vec<str> = []
+    for m in st.mounts { mount_roots.push(m.root.clone()) }
+    if st.settings.clean_recents(st.home.clone(), mount_roots) {
+        save_settings(st)
+    }
     st.show_chart = st.settings.show_chart
     st.cache_scans = st.settings.cache_scans
     rebuild_start_paths(mut st)
