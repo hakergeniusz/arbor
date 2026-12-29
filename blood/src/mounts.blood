@@ -11,7 +11,10 @@ pub struct MountInfo {
 }
 
 pub fn home_path() -> Option<str> needs { std.sys.Env } {
-    std.sys.Env.snapshot().get("HOME")
+    match std.sys.Env.var_non_empty("HOME") {
+        .Some(h) => Option.Some(h.clone()),
+        .None => Option.None,
+    }
 }
 
 pub fn list_mounts() -> Vec<MountInfo> needs { std.sys.Fs, fsx.Sys } {

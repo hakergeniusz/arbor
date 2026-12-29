@@ -137,6 +137,7 @@ pub fn draw(s: State, mut v: adw.app.View<Msg>) {
     if s.view == 0u8 {
         v.toolbar_view("start_tv", "Arbor", "See where your disk space grows") { mut v =>
             v.scroll("start_scroll") { mut v =>
+                v.vbox("start_vbox", 12i32) { mut v =>
                 if !s.home.is_empty() {
                     v.section("This Device", "") { mut v =>
                         v.action_row("home_row", "Home Folder", s.home.clone(), .ScanPath { path: s.home.clone() })
@@ -172,6 +173,7 @@ pub fn draw(s: State, mut v: adw.app.View<Msg>) {
                         }
                     }
                 }
+                }
             }
         }
         return
@@ -198,22 +200,25 @@ pub fn draw(s: State, mut v: adw.app.View<Msg>) {
                         description: "No items to show here.",
                     })
                 } else {
-                    let i: u64 = 0u64
-                    while i < s.rows.len() {
-                        let r = s.rows[i]
-                        v.hbox("row_${i}", 8i32) { mut v =>
-                            v.button("row_btn_${i}", r.name.clone(), .RowClick { path: r.path.clone(), is_dir: r.is_dir })
-                            v.css("flat")
-                            v.hexpand(true)
-                            v.label("row_size_${i}", r.size_label.clone())
-                            v.css("dim-label")
-                            v.label("row_items_${i}", r.items_label.clone())
-                            v.css("dim-label")
-                            v.label("row_day_${i}", r.day_label.clone())
-                            v.css("dim-label")
+                    v.vbox("rows_box", 4i32) { mut v =>
+                        let i: u64 = 0u64
+                        while i < s.rows.len() {
+                            let r = s.rows[i]
+                            v.hbox("row_${i}", 8i32) { mut v =>
+                                v.button("row_btn_${i}", r.name.clone(), .RowClick { path: r.path.clone(), is_dir: r.is_dir })
+                                v.css("flat")
+                                v.hexpand(true)
+                                v.label("row_size_${i}", r.size_label.clone())
+                                v.css("dim-label")
+                                v.label("row_items_${i}", r.items_label.clone())
+                                v.css("dim-label")
+                                v.label("row_day_${i}", r.day_label.clone())
+                                v.css("dim-label")
+                            }
+                            i += 1u64
                         }
-                        i += 1u64
                     }
+                    v.hexpand(true)
                 }
             }
             v.expand(.Both)
