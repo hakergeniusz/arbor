@@ -1,0 +1,90 @@
+/// Mounted-filesystem enumeration for the start page (docs/01 §1).
+/// Reads /proc/self/mounts and asks statvfs for live usage.
+namespace arbor
+
+@derive(Eq, Show)
+pub struct MountInfo {
+    pub root: str = ""
+    pub name: str = ""
+    pub total: u64 = 0u64
+    pub available: u64 = 0u64
+}
+
+pub fn home_path() -> Option<str> needs { std.sys.Env } {
+    std.sys.Env.snapshot().get("HOME")
+}
+
+pub fn list_mounts() -> Vec<MountInfo> needs { std.sys.Fs, fsx.Sys } {
+    let out = Vec.new<MountInfo>()
+    let labels = device_labels()
+    let data = try { std.sys.Fs.read_text("/proc/self/mounts")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return out }
+    let entries: Vec<MountInfo> = []
+    let seen_devices: Vec<str> = []
+    for line in data.lines() {
+        let fields = line.split(" ")
+        let dev: str = ""
+        let mnt: str = ""
+        let fstype: str = ""
+        let fi: u64 = 0u64
+        for f in fields {
+            if f.is_empty() { continue }
+            if fi == 0u64 { dev = f.clone() }
+            else if fi == 1u64 { mnt = f.clone() }
+            else if fi == 2u64 { fstype = f.clone(); break }
+            fi += 1u64
+        }
+        if fstype.is_empty() || !dev.starts_with("/dev/") || dev.starts_with("/dev/loop") { continue }
+        let root = unescape_mount_path(mnt)
+        if is_internal_location(root) { continue }
+        let slash = dev.rfind("/") ?? continue
+        let dev_short = dev[slash + 1u64..dev.len()].clone()
+        if seen_devices.contains(dev_short) { continue }
+        seen_devices.push(dev_short.clone())
+        let name: str = try { labels.get(dev_short.clone())? } catch { NotFound { .. } => dev_short.clone() }
+        entries.push(MountInfo { root, name })
+    }
+    entries.sort_by({ (a: MountInfo, b: MountInfo) -> Ordering =>
+        let a_root = a.root == "/"
+        let b_root = b.root == "/"
+        if a_root && !b_root { return .Less }
+        if b_root && !a_root { return .Greater }
+        if a.root < b.root { return .Less }
+        if a.root > b.root { return .Greater }
+        .Equal
+    })
+    let seen_roots: Vec<str> = []
+    for entry in entries {
+        if seen_roots.contains(entry.root) { continue }
+        seen_roots.push(entry.root.clone())
+        let info = entry.clone()
+        match fsx.statvfs(info.root) {
+            .Some(pair) => { info.total = pair.0; info.available = pair.1 }
+            .None => {}
+        }
+        out.push(move info)
+    }
+    out
+}
+
+fn device_labels() -> Map<str, str> needs { std.sys.Fs } {
+    let map = Map.new<str, str>()
+    let entries = try { std.sys.Fs.list("/dev/disk/by-label")? } catch { std.sys.IoError { .. } => return map }
+    for e in entries {
+        let target = try { std.sys.Fs.read_link(join_path("/dev/disk/by-label", e.name))? } catch { std.sys.IoError { .. } => continue }
+        let slash = target.rfind("/") ?? continue
+        let dev = target[slash + 1u64..target.len()].clone()
+        map.insert(dev, e.name.clone())
+    }
+    map
+}
+
+fn unescape_mount_path(mnt: str) -> str {
+    mnt.replace("\\040", " ").replace("\\134", "\\")
+}
+
+fn is_internal_location(root: str) -> bool {
+    for p in ["/proc", "/sys", "/dev", "/run", "/var/run", "/boot/efi", "/efi"] {
+        if path_starts_with(root, p) { return true }
+    }
+    false
+}

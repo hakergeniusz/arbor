@@ -1,0 +1,268 @@
+/// On-disk scan cache: $XDG_CACHE_HOME/arbor/scans/, 12-hour TTL,
+/// stale-while-revalidate. Format is the flat pre-order ARBCACHE2 stream
+/// compatible with the Rust Arbor implementation.
+namespace arbor
+
+pub const CACHE_TTL_SECS: i64 = 12i64 * 3600i64
+pub const MAGIC: str = "ARBCACHE2"
+const MAX_FILES: u64 = 4u64
+const MAX_TOTAL_BYTES: u64 = 256u64 * 1024u64 * 1024u64
+
+pub struct CachedScan {
+    pub tree: Tree = Tree {}
+    pub scanned_at: i64 = 0i64
+}
+
+pub fn cache_base() -> Option<str> needs { std.sys.Env } {
+    let env = std.sys.Env.snapshot()
+    let xdg = env.get("XDG_CACHE_HOME")
+    if xdg is .Some(v) {
+        if !v.is_empty() { return Option.Some(v.clone()) }
+    }
+    let home = env.get("HOME")
+    if home is .Some(h) {
+        if !h.is_empty() { return Option.Some("$h/.cache") }
+    }
+    Option.None
+}
+
+pub fn cache_file_for(base: str, root: str) -> str {
+    let suffix_raw = leaf_name(root)
+    let suffix: str = ""
+    for c in suffix_raw.chars() {
+        if (c >= 97u32 && c <= 122u32) || (c >= 65u32 && c <= 90u32)
+            || (c >= 48u32 && c <= 57u32) || c == 45u32 || c == 95u32 {
+            suffix.push(char_str(c))
+        } else {
+            suffix.push("_")
+        }
+        if suffix.len() >= 40u64 { break }
+    }
+    let hash = simple_hash(root)
+    "$base/arbor/scans/${hash}-$suffix.tree"
+}
+
+fn char_str(c: u32) -> str {
+    let bs: Vec<u8> = []
+    if c < 128u32 { bs.push(c.to_u8()) }
+    std.text.from_utf8(bs) ?? "?"
+}
+
+@overflow(wrap)
+fn simple_hash(s: str) -> str {
+    let h: u64 = 14695981039346656037u64
+    for b in std.bytes.of_str(s) {
+        h ^= b.to_u64()
+        h = h * 1099511628211u64
+    }
+    hex_u64(h)
+}
+
+fn hex_u64(v: u64) -> str {
+    let out: Vec<u8> = []
+    let i: u64 = 60u64
+    while true {
+        let shift: u64 = i
+        let n = (v >> shift) & 15u64
+        let b: u8 = if n < 10u64 { 48u8 + n.to_u8() } else { 87u8 + n.to_u8() }
+        out.push(b)
+        if shift == 0u64 { break }
+        i -= 4u64
+    }
+    std.text.from_utf8_slice(out) ?? ""
+}
+
+pub fn cache_path(root: str) -> Option<str> needs { std.sys.Env } {
+    let base = cache_base()?
+    .Some(cache_file_for(base, root))
+}
+
+pub fn is_expired(scanned_at: i64) -> bool needs { fsx.Sys } {
+    let now = fsx.now_secs()
+    if now < scanned_at { return false }
+    (now - scanned_at) > CACHE_TTL_SECS
+}
+
+/// Encode a flat pre-order cache stream from a completed Tree.
+pub fn encode_tree(t: Tree, root_mtime: i64, scanned_at: i64) -> Vec<u8> {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str(MAGIC)
+    buf.push_u32_le(t.nodes.len().to_u32())
+    buf.push_u64_le(i64_bits(root_mtime))
+    buf.push_u64_le(i64_bits(scanned_at))
+    let root_str = t.nodes[t.root].path.clone()
+    buf.push_u16_le(root_str.len().to_u16())
+    buf.push_str(root_str)
+    let i: u64 = 0u64
+    while i < t.nodes.len() {
+        let n = t.nodes[i]
+        let parent = if n.parent == NO_PARENT { 4294967295u32 } else { n.parent.to_u32() }
+        buf.push_u32_le(parent)
+        let flags: u8 = 0u8
+        if n.is_dir { flags |= 1u8 }
+        if n.error { flags |= 2u8 }
+        buf.push_byte(flags)
+        buf.push_u64_le(n.own_size)
+        match n.mtime {
+            .Some(m) => {
+                buf.push_byte(1u8)
+                buf.push_u64_le(i64_bits(m))
+            }
+            .None => buf.push_byte(0u8)
+        }
+        buf.push_u16_le(n.name.len().to_u16())
+        buf.push_str(n.name)
+        i += 1u64
+    }
+    buf.into_vec()
+}
+
+/// Decode a flat cache stream into a Tree. Returns None on bad magic,
+/// truncated stream, wrong root path, TTL expiry or malformed data.
+pub fn decode_tree(data: [u8], root: str) -> Option<CachedScan> needs { fsx.Sys } {
+    if data.len() < 9u64 + 4u64 + 8u64 + 8u64 + 2u64 { return .None }
+    for i in 0..9u64 {
+        if data[i] != MAGIC.byte(i) { return .None }
+    }
+    let pos: u64 = 9u64
+    let node_count = u32_le(data, pos).to_u64()
+    let _root_mtime = u64_le(data, pos + 4u64)
+    let scanned_at_bits = u64_le(data, pos + 12u64)
+    let scanned_at: i64 = u64_bits(scanned_at_bits)
+    if is_expired(scanned_at) { return .None }
+    let root_len = u16_le(data, pos + 20u64).to_u64()
+    if root_len > 4096u64 || pos + 22u64 + root_len > data.len() { return .None }
+    let cached_root = try { std.text.from_utf8_slice(data[pos + 22u64 .. pos + 22u64 + root_len])? } catch { std.Malformed { .. } => return .None }
+    if cached_root != root || node_count == 0u64 || node_count > 20000000u64 { return .None }
+    let t = Tree { nodes: [], root: 0u64 }
+    let p: u64 = pos + 22u64 + root_len
+    let rec: u64 = 0u64
+    while rec < node_count {
+        if p + 4u64 + 1u64 + 8u64 + 1u64 + 2u64 > data.len() { return .None }
+        let parent_raw = u32_le(data, p)
+        p += 4u64
+        let flags = data[p]
+        p += 1u64
+        let own_size = u64_le(data, p)
+        p += 8u64
+        let mtime: Option<i64> = if data[p] == 1u8 {
+            p += 1u64
+            if p + 8u64 > data.len() { return .None }
+            let bits = u64_le(data, p)
+            p += 8u64
+            .Some(u64_bits(bits))
+        } else {
+            p += 1u64
+            .None
+        }
+        let name_len = u16_le(data, p).to_u64()
+        p += 2u64
+        if name_len > 4096u64 || p + name_len > data.len() { return .None }
+        let name = try { std.text.from_utf8_slice(data[p .. p + name_len])? } catch { std.Malformed { .. } => return .None }
+        p += name_len
+        let is_root = parent_raw == 4294967295u32
+        let node_path = if is_root { root.clone() } else {
+            let parent_idx = parent_raw.to_u64()
+            if parent_idx >= t.nodes.len() || !t.nodes[parent_idx].is_dir { return .None }
+            join_path(t.nodes[parent_idx].path, name)
+        }
+        let node = Node {
+            parent: if is_root { NO_PARENT } else { parent_raw.to_u64() },
+            name,
+            path: node_path,
+            is_dir: flags & 1u8 != 0u8,
+            error: flags & 2u8 != 0u8,
+            own_size,
+            size: own_size,
+            items: 1u64,
+            mtime,
+            measured: true,
+        }
+        let id = t.nodes.len()
+        t.nodes.push(move node)
+        if is_root {
+            t.root = id
+        } else {
+            Tree.push_child(mut t, parent_raw.to_u64(), id)
+        }
+        rec += 1u64
+    }
+    // Bottom-up aggregation (children always have higher indices than parents).
+    let i: u64 = t.nodes.len()
+    while i > 1u64 {
+        i -= 1u64
+        let parent = t.nodes[i].parent
+        if parent != NO_PARENT {
+            t.nodes[parent].size += t.nodes[i].size
+            t.nodes[parent].items += t.nodes[i].items
+        }
+    }
+    .Some(CachedScan { tree: move t, scanned_at })
+}
+
+pub fn load(root: str) -> Option<CachedScan> needs { std.sys.Env, std.sys.Fs, fsx.Sys } {
+    let path = cache_path(root)?
+    let bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return .None }
+    decode_tree(bytes.view_of(), root)
+}
+
+pub fn save(t: Tree, root: str, root_mtime: i64) -> bool needs { std.sys.Env, std.sys.Fs, fsx.Sys } {
+    let path = cache_path(root) ?? return false
+    let parent = parent_path(path)
+    try { std.sys.Fs.make_dir_all(parent)? } catch { std.sys.IoError { .. } => return false }
+    let data = encode_tree(t, root_mtime, fsx.now_secs())
+    try { std.sys.Fs.write_atomic(path, data)? } catch { std.sys.IoError { .. } => return false }
+    prune(parent)
+    true
+}
+
+fn prune(dir: str) needs { std.sys.Fs, fsx.Sys } {
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return }
+    let now = fsx.now_secs()
+    let files: Vec<(i64, u64, str)> = []
+    for e in entries {
+        let full = join_path(dir, e.name)
+        if e.name.ends_with(".tree.tmp") {
+            let st = fsx.lstat(full) ?? continue
+            if now - st.mtime > 24i64 * 3600i64 {
+                let _ = try { std.sys.Fs.remove(full)? } catch { std.sys.IoError { .. } => () }
+            }
+            continue
+        }
+        if !e.name.ends_with(".tree") { continue }
+        let st = fsx.lstat(full) ?? continue
+        if now - st.mtime > CACHE_TTL_SECS {
+            let _ = try { std.sys.Fs.remove(full)? } catch { std.sys.IoError { .. } => () }
+            continue
+        }
+        files.push((st.mtime, st.size, full))
+    }
+    files.sort_by({ (a: (i64, u64, str), b: (i64, u64, str)) -> Ordering =>
+        if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else { .Equal }
+    })
+    let kept: u64 = 0u64
+    let kept_bytes: u64 = 0u64
+    for f in files {
+        kept += 1u64
+        kept_bytes += f.1
+        if kept > MAX_FILES || kept_bytes > MAX_TOTAL_BYTES {
+            let _ = try { std.sys.Fs.remove(f.2)? } catch { std.sys.IoError { .. } => () }
+        }
+    }
+}
+
+fn u16_le(bs: [u8], at: u64) -> u32 {
+    bs[at].to_u32() | (bs[at + 1u64].to_u32() << 8u32)
+}
+
+fn u32_le(bs: [u8], at: u64) -> u32 {
+    u16_le(bs, at) | (u16_le(bs, at + 2u64) << 16u32)
+}
+
+fn u64_le(bs: [u8], at: u64) -> u64 {
+    u32_le(bs, at).to_u64() | (u32_le(bs, at + 4u64).to_u64() << 32u64)
+}
+
+pub fn i64_bits(v: i64) -> u64 { v.to_u64() }
+
+pub fn u64_bits(v: u64) -> i64 { v.to_i64() }

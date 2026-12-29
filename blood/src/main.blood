@@ -1,0 +1,316 @@
+/// Arbor Blood application (GTK4/Libadwaita via blood-gtk adw.app).
+/// Start page, synchronous background-free scan via the ported scanner core,
+/// folder navigation, sorted result rows, copy/open/trash with mandatory confirmation.
+namespace arbor
+
+const BLOOD_APP_ID: str = "io.github.hakergeniusz.Arbor-blood"
+
+pub struct Row {
+    pub path: str = ""
+    pub name: str = ""
+    pub is_dir: bool = false
+    pub size: u64 = 0u64
+    pub size_label: str = ""
+    pub items_label: str = ""
+    pub day_label: str = ""
+    pub error: bool = false
+}
+
+pub struct State {
+    pub view: u8 = 0u8
+    pub root: str = ""
+    pub current: str = ""
+    pub rows: Vec<Row> = []
+    pub tree: Tree = Tree {}
+    pub settings: Settings = Settings {}
+    pub home: str = ""
+    pub mounts: Vec<MountInfo> = []
+    pub selected_path: str = ""
+    pub status: str = ""
+}
+
+@derive(Eq, Show)
+pub enum Msg {
+    ScanPath { path: str }
+    RowClick { path: str, is_dir: bool }
+    Back
+    Rescan
+    Home
+    OpenSelected
+    CopySelected
+    AskTrash
+    ConfirmTrash
+    ClearRecents
+    Noop
+}
+
+priv fn load_settings() -> Settings needs { std.sys.Env, std.sys.Fs } {
+    match Settings.default_path() {
+        .Some(p) => Settings.load_from(p)
+        .None => Settings.default()
+    }
+}
+
+priv fn save_settings(s: State) needs { std.sys.Env, std.sys.Fs } {
+    if Settings.default_path() is .Some(p) {
+        let _ = s.settings.save_to(p)
+    }
+}
+
+pub fn State.init() -> State needs { std.sys.Env, std.sys.Fs, fsx.Sys } {
+    let st = State {}
+    st.settings = load_settings()
+    st.home = home_path() ?? ""
+    st.mounts = list_mounts()
+    st
+}
+
+priv fn build_rows(mut s: State) needs { fsx.Sys } {
+    let rows: Vec<Row> = []
+    let idx = Tree.find(s.tree, s.current) ?? 0u64
+    let children = s.tree.nodes[idx].children.clone()
+    let now = fsx.now_secs()
+    for ci in children {
+        if ci >= s.tree.nodes.len() { continue }
+        let mtime = s.tree.nodes[ci].mtime
+        let day = match mtime {
+            .Some(m) => relative_day(m, now, 0i32)
+            .None => "Unknown"
+        }
+        rows.push(Row {
+            path: s.tree.nodes[ci].path.clone(),
+            name: s.tree.nodes[ci].name.clone(),
+            is_dir: s.tree.nodes[ci].is_dir,
+            size: s.tree.nodes[ci].size,
+            size_label: if s.tree.nodes[ci].error { "-" } else { size(s.tree.nodes[ci].size) },
+            items_label: if s.tree.nodes[ci].error { "" } else { items(s.tree.nodes[ci].items, 0i32) },
+            day_label: day,
+            error: s.tree.nodes[ci].error,
+        })
+    }
+    rows.sort_by { a, b =>
+        if a.error && !b.error { return .Greater }
+        if !a.error && b.error { return .Less }
+        if a.size > b.size { return .Greater }
+        if a.size < b.size { return .Less }
+        if a.name < b.name { return .Less }
+        if a.name > b.name { return .Greater }
+        .Equal
+    }
+    s.rows = rows
+}
+
+priv fn do_scan(mut s: State, path: str) needs { fsx.Sys, fsx.Wake, gioextra.Sys, std.sys.Env, std.sys.Fs } {
+    let (out, cancel) = new_boxes()
+    let cfg = ScanConfig {
+        root: path.clone(),
+        recursive_mounts: s.settings.recursive_mounts,
+        ignored: s.settings.ignored.clone(),
+        out_box: out,
+        cancel_box: cancel,
+    }
+    run_scan(cfg)
+    let ups = drain_updates(out)
+    let tree = Tree.new_dir(EntryMeta {
+        name: leaf_name(path.clone()),
+        path: path.clone(),
+        is_dir: true,
+        error: false,
+        own_size: 0u64,
+        mtime: .None,
+    })
+    while !ups.is_empty() {
+        let u = try { ups.remove(0u64)? } catch { std.NotFound { .. } => break }
+        let _ = apply_update(mut tree, move u)
+    }
+    s.tree = move tree
+    s.root = path.clone()
+    s.current = path.clone()
+    s.selected_path = ""
+    s.view = 1u8
+    s.settings.push_recent(path)
+    save_settings(s)
+    build_rows(mut s)
+}
+
+pub fn draw(s: State, mut v: adw.app.View<Msg>) {
+    if s.view == 0u8 {
+        v.toolbar_view("start_tv", "Arbor", "See where your disk space grows") { mut v =>
+            v.scroll("start_scroll") { mut v =>
+                if !s.home.is_empty() {
+                    v.section("This Device", "") { mut v =>
+                        v.action_row("home_row", "Home Folder", s.home.clone(), .ScanPath { path: s.home.clone() })
+                    }
+                }
+                if !s.mounts.is_empty() {
+                    v.section("Mounted Locations", "") { mut v =>
+                        let i: u64 = 0u64
+                        while i < s.mounts.len() {
+                            let m = s.mounts[i]
+                            v.action_row("mount_${i}", m.name.clone(), m.root.clone(), .ScanPath { path: m.root.clone() })
+                            i += 1u64
+                        }
+                    }
+                }
+                if !s.settings.recents.is_empty() {
+                    v.section("Recents", "") { mut v =>
+                        let i: u64 = 0u64
+                        while i < s.settings.recents.len() {
+                            let p = s.settings.recents[i]
+                            v.action_row("recent_${i}", leaf_name(p), p.clone(), .ScanPath { path: p.clone() })
+                            i += 1u64
+                        }
+                        v.action_row("clear_recents", "Clear Recent List", "Remove all recent locations", .ClearRecents)
+                    }
+                }
+                if !s.settings.ignored.is_empty() {
+                    v.section("Ignored Locations", "") { mut v =>
+                        let i: u64 = 0u64
+                        while i < s.settings.ignored.len() {
+                            v.info_row("ignored_${i}", adw.app.InfoOptions { title: s.settings.ignored[i].clone(), subtitle: "Excluded from scans", value: "" })
+                            i += 1u64
+                        }
+                    }
+                }
+            }
+        }
+        return
+    }
+
+    let title = leaf_name(s.current)
+    v.toolbar_view("result_tv", title, s.current) { mut v =>
+        v.header_button_start("back_btn", "go-previous-symbolic", "Back", .Back)
+        v.header_button_end("rescan_btn", "view-refresh-symbolic", "Rescan", .Rescan)
+        v.vbox("result_body", 6i32) { mut v =>
+            if !s.selected_path.is_empty() {
+                v.hbox("actions", 6i32) { mut v =>
+                    v.pill("Open Externally", .OpenSelected)
+                    v.pill("Copy Path", .CopySelected)
+                    v.danger_pill("Move to Trash", .AskTrash)
+                }
+                v.caption(s.selected_path)
+            }
+            v.scroll("rows_scroll") { mut v =>
+                if s.rows.is_empty() {
+                    v.status(adw.app.StatusOptions {
+                        icon: "folder-symbolic",
+                        title: "Empty folder",
+                        description: "No items to show here.",
+                    })
+                } else {
+                    let i: u64 = 0u64
+                    while i < s.rows.len() {
+                        let r = s.rows[i]
+                        v.hbox("row_${i}", 8i32) { mut v =>
+                            v.button("row_btn_${i}", r.name.clone(), .RowClick { path: r.path.clone(), is_dir: r.is_dir })
+                            v.css("flat")
+                            v.hexpand(true)
+                            v.label("row_size_${i}", r.size_label.clone())
+                            v.css("dim-label")
+                            v.label("row_items_${i}", r.items_label.clone())
+                            v.css("dim-label")
+                            v.label("row_day_${i}", r.day_label.clone())
+                            v.css("dim-label")
+                        }
+                        i += 1u64
+                    }
+                }
+            }
+            v.expand(.Both)
+        }
+        v.margin_all(8i32)
+    }
+}
+
+pub fn on(mut s: State, move msg: Msg, mut cmds: adw.app.Cmds<Msg>)
+    needs { fsx.Sys, fsx.Wake, gioextra.Sys, std.sys.Env, std.sys.Fs } {
+    match move msg {
+        .ScanPath { path } => {
+            if path.is_empty() { cmds.toast("No folder selected", 2u32) }
+            else { do_scan(mut s, path) }
+        }
+        .RowClick { path, is_dir } => {
+            s.selected_path = path.clone()
+            if is_dir && path != s.current {
+                s.current = path
+                s.selected_path = ""
+                build_rows(mut s)
+                        }
+        }
+        .Back => {
+            if s.current == s.root || s.root.is_empty() {
+                s.view = 0u8
+                s.rows.clear()
+                s.selected_path = ""
+            } else {
+                s.current = parent_path(s.current)
+                s.selected_path = ""
+                build_rows(mut s)
+                        }
+        }
+        .Rescan => {
+            if !s.root.is_empty() { do_scan(mut s, s.root.clone()) }
+        }
+        .Home => s.view = 0u8
+        .OpenSelected => {
+            if !s.selected_path.is_empty() {
+                let ok = gioextra.open_uri("file://${s.selected_path}")
+                if !ok { cmds.toast("Failed to open file", 3u32) }
+            }
+        }
+        .CopySelected => {
+            if !s.selected_path.is_empty() {
+                let _ = gioextra.clipboard_set_text(s.selected_path)
+                cmds.toast("Copied to clipboard", 2u32)
+            }
+        }
+        .AskTrash => {
+            if !s.selected_path.is_empty() {
+                let kind = if fsx.lstat(s.selected_path) is .Some(st) {
+                    if st.is_dir != 0i32 { "folder" } else { "file" }
+                } else { "item" }
+                cmds.alert(adw.app.AlertOptions {
+                    heading: "Move ${kind} to Trash?",
+                    body: "${s.selected_path}\n\nThe item will be moved to the Trash and can be restored from there.",
+                    cancel_label: "Cancel",
+                    confirm_label: "Move to Trash",
+                    appearance: .Destructive,
+                }, .ConfirmTrash)
+            }
+        }
+        .ConfirmTrash => {
+            if !s.selected_path.is_empty() {
+                let path = s.selected_path.clone()
+                let existed = fsx.lstat(path) is .Some(_)
+                if !existed {
+                    cmds.toast("Item no longer exists", 3u32)
+                    s.selected_path = ""
+                } else if trash(path) {
+                    cmds.toast("Moved to Trash", 3u32)
+                    s.selected_path = ""
+                    if !s.root.is_empty() { do_scan(mut s, s.root.clone()) }
+                } else {
+                    cmds.toast("Failed to move item to Trash", 3u32)
+                }
+            }
+        }
+        .ClearRecents => {
+            s.settings.clear_recents()
+            save_settings(s)
+        }
+        .Noop => ()
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } fails { gobject.GError } {
+    provide { fsx.Sys, fsx.Wake, gioextra.Sys, gobject.Sys, gtk.Sys, adw.Sys } {
+        let st = State.init()
+        let cfg = adw.app.RunConfig {
+            app_id: BLOOD_APP_ID,
+            title: "Arbor",
+            width: 960i32,
+            height: 600i32,
+        }
+        adw.app.launch_with(cfg, st, draw, on)?
+    }
+}

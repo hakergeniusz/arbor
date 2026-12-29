@@ -1,0 +1,13 @@
+Package {
+    name: "arbor"
+    version: "0.1.0"
+    entry: "arbor.main"
+    deps: [
+        Dep { name: "fsx", source: .Path { path: "pkg/fsx" }, allow_ffi: true },
+        Dep { name: "gioextra", source: .Path { path: "pkg/gioextra" }, allow_ffi: true },
+        Dep { name: "gobject", source: .Git { url: "https://github.com/nskier/blood-gtk.git", tag: "v0.4.0", path: "pkg/gobject" }, allow_ffi: true },
+        Dep { name: "gtk", source: .Git { url: "https://github.com/nskier/blood-gtk.git", tag: "v0.4.0", path: "pkg/gtk" }, allow_ffi: true },
+        Dep { name: "adw", source: .Git { url: "https://github.com/nskier/blood-gtk.git", tag: "v0.4.0", path: "pkg/adw" }, allow_ffi: true },
+        Dep { name: "adw.app", source: .Git { url: "https://github.com/nskier/blood-gtk.git", tag: "v0.4.0", path: "pkg/adw.app" }, allow_ffi: true },
+    ]
+}
