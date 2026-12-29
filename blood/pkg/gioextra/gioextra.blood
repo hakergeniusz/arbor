@@ -1,0 +1,103 @@
+/// Small GTK/GIO helpers that blood-gtk v0.4.0 does not expose yet:
+/// GSettings access, session D-Bus name/paste calls, text clipboard, open-uri, trash.
+namespace gioextra
+
+@repr(transparent) @derive(Copy, Eq)
+pub struct Settings {
+    priv raw: u64
+}
+
+pub extern service Sys {
+    fn settings_new(schema_id: std.ffi.CStr) -> u64 = "blood_gioextra_settings_new"
+    fn settings_unref(raw: u64) = "blood_gioextra_settings_unref"
+    fn settings_get_boolean(raw: u64, key: std.ffi.CStr) -> i32 = "blood_gioextra_settings_get_boolean"
+    fn settings_set_boolean(raw: u64, key: std.ffi.CStr, value: i32) -> i32 = "blood_gioextra_settings_set_boolean"
+    fn settings_get_int(raw: u64, key: std.ffi.CStr) -> i32 = "blood_gioextra_settings_get_int"
+    fn settings_set_int(raw: u64, key: std.ffi.CStr, value: i32) -> i32 = "blood_gioextra_settings_set_int"
+    fn settings_get_string(raw: u64, key: std.ffi.CStr, out: [u8]) -> i64 = "blood_gioextra_settings_get_string"
+    fn settings_set_string(raw: u64, key: std.ffi.CStr, value: std.ffi.CStr) -> i32 = "blood_gioextra_settings_set_string"
+    fn settings_get_strv(raw: u64, key: std.ffi.CStr, out: [u8]) -> i64 = "blood_gioextra_settings_get_strv"
+    fn dbus_name_has_owner(name: std.ffi.CStr) -> i32 = "blood_gioextra_dbus_name_has_owner"
+    fn dbus_call_text(bus_name: std.ffi.CStr, obj_path: std.ffi.CStr, iface: std.ffi.CStr, method: std.ffi.CStr, text: std.ffi.CStr, timeout_ms: i32) -> i32 = "blood_gioextra_dbus_call_text"
+    fn clipboard_set_text(text: std.ffi.CStr) -> i32 = "blood_gioextra_clipboard_set_text"
+    fn clipboard_get_text(out: [u8]) -> i64 = "blood_gioextra_clipboard_get_text"
+    fn open_uri(uri: std.ffi.CStr) -> i32 = "blood_gioextra_open_uri"
+    fn trash_file(path: std.ffi.CStr) -> i32 = "blood_gioextra_trash_file"
+    fn free_string(raw: u64) = "blood_gioextra_free_string"
+    fn free_strv(raw: u64) = "blood_gioextra_free_strv"
+}
+
+priv fn to_cstr(s: str) -> std.ffi.CStr needs { std.mem.Arena } {
+    try { std.ffi.CStr.from_str(s)? } catch { std.Malformed { at } => { let _ = at; c"" } }
+}
+
+pub fn Settings.new(schema_id: str) -> Option<Settings> needs { Sys } {
+    provide { std.mem.Arena } {
+        let raw = Sys.settings_new(to_cstr(schema_id))
+        if raw == 0u64 { .None } else { .Some(Settings { raw }) }
+    }
+}
+
+pub fn Settings.close(move s: Settings) needs { Sys } { Sys.settings_unref(s.raw) }
+pub fn Settings.boolean(s: Settings, key: str) -> bool needs { Sys } {
+    provide { std.mem.Arena } { Sys.settings_get_boolean(s.raw, to_cstr(key)) != 0i32 }
+}
+pub fn Settings.set_boolean(s: Settings, key: str, value: bool) -> bool needs { Sys } {
+    provide { std.mem.Arena } { Sys.settings_set_boolean(s.raw, to_cstr(key), if value { 1i32 } else { 0i32 }) != 0i32 }
+}
+pub fn Settings.integer(s: Settings, key: str) -> i32 needs { Sys } {
+    provide { std.mem.Arena } { Sys.settings_get_int(s.raw, to_cstr(key)) }
+}
+pub fn Settings.set_integer(s: Settings, key: str, value: i32) -> bool needs { Sys } {
+    provide { std.mem.Arena } { Sys.settings_set_int(s.raw, to_cstr(key), value) != 0i32 }
+}
+pub fn Settings.string(s: Settings, key: str) -> str needs { Sys } {
+    let buf: [u8] = [0u8; 4096u64]
+    let n = provide { std.mem.Arena } { Sys.settings_get_string(s.raw, to_cstr(key), buf) }
+    if n <= 0i64 { return "" }
+    let len = n.to_u64()
+    try { std.text.from_utf8_slice(buf[0u64..len])? } catch { std.Malformed { .. } => "" }
+}
+pub fn Settings.set_string(s: Settings, key: str, value: str) -> bool needs { Sys } {
+    provide { std.mem.Arena } {
+        Sys.settings_set_string(s.raw, to_cstr(key), to_cstr(value)) != 0i32
+    }
+}
+pub fn Settings.string_list(s: Settings, key: str) -> Vec<str> needs { Sys } {
+    let out = Vec.new<str>()
+    let buf: [u8] = [0u8; 16384u64]
+    let n = provide { std.mem.Arena } { Sys.settings_get_strv(s.raw, to_cstr(key), buf) }
+    if n <= 0i64 { return out }
+    let len = n.to_u64()
+    let text = try { std.text.from_utf8_slice(buf[0u64..len])? } catch { std.Malformed { .. } => "" }
+    if text.is_empty() { return out }
+    for line in text.split("\n") {
+        if !line.is_empty() { out.push(line.clone()) }
+    }
+    out
+}
+
+pub fn dbus_name_has_owner(name: str) -> bool needs { Sys } {
+    provide { std.mem.Arena } { Sys.dbus_name_has_owner(to_cstr(name)) != 0i32 }
+}
+pub fn dbus_call_text(bus_name: str, obj_path: str, iface: str, method: str, text: str, timeout_ms: i32) -> bool needs { Sys } {
+    provide { std.mem.Arena } {
+        Sys.dbus_call_text(to_cstr(bus_name), to_cstr(obj_path), to_cstr(iface), to_cstr(method), to_cstr(text), timeout_ms) != 0i32
+    }
+}
+pub fn clipboard_set_text(text: str) -> bool needs { Sys } {
+    provide { std.mem.Arena } { Sys.clipboard_set_text(to_cstr(text)) != 0i32 }
+}
+pub fn clipboard_get_text() -> str needs { Sys, std.sys.Host } {
+    let buf: [u8] = [0u8; 65536u64]
+    let n = Sys.clipboard_get_text(buf)
+    if n <= 0i64 { return "" }
+    let len = n.to_u64()
+    try { std.text.from_utf8_slice(buf[0u64..len])? } catch { std.Malformed { .. } => "" }
+}
+pub fn open_uri(uri: str) -> bool needs { Sys } {
+    provide { std.mem.Arena } { Sys.open_uri(to_cstr(uri)) != 0i32 }
+}
+pub fn trash_file(path: str) -> bool needs { Sys } {
+    provide { std.mem.Arena } { Sys.trash_file(to_cstr(path)) != 0i32 }
+}

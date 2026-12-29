@@ -1,0 +1,126 @@
+/// User-facing persistent state ($XDG_STATE_HOME/arbor/state.json).
+namespace arbor
+
+@derive(std.Json, Eq, Show, Copy)
+pub struct WindowSize {
+    pub width: i32 = 0i32
+    pub height: i32 = 0i32
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Settings {
+    pub recents: Vec<str> = []
+    pub ignored: Vec<str> = []
+    pub recursive_mounts: bool = false
+    pub show_chart: bool = true
+    pub cache_scans: bool = true
+    pub window_size: Option<WindowSize> = .None
+}
+
+pub fn Settings.default() -> Settings {
+    Settings {}
+}
+
+pub fn Settings.push_recent(mut s: Settings, path: str) {
+    let kept = Vec.new<str>()
+    for p in s.recents {
+        if p != path { kept.push(p.clone()) }
+    }
+    s.recents = move kept
+    let _ = try { s.recents.insert(0u64, path.clone())? } catch { std.NotFound { .. } => () }
+    while s.recents.len() > 20u64 {
+        let _ = try { s.recents.pop()? } catch { std.NotFound { .. } => "" }
+    }
+}
+
+pub fn Settings.clear_recents(mut s: Settings) {
+    s.recents.clear()
+}
+
+pub fn Settings.add_ignored(mut s: Settings, path: str) {
+    if !s.ignored.contains(path) { s.ignored.push(path.clone()) }
+}
+
+pub fn Settings.remove_ignored(mut s: Settings, path: str) {
+    let kept = Vec.new<str>()
+    for p in s.ignored {
+        if p != path { kept.push(p.clone()) }
+    }
+    s.ignored = move kept
+}
+
+/// True when `path` is an ignored location or inside one (D15).
+pub fn Settings.is_ignored(s: Settings, path: str) -> bool {
+    for ig in s.ignored {
+        if path_starts_with(path, ig) || path_starts_with(ig, path) { return true }
+    }
+    false
+}
+
+pub fn Settings.default_path() -> Option<str> needs { std.sys.Env } {
+    let env = std.sys.Env.snapshot()
+    let xdg = env.get("XDG_STATE_HOME")
+    if xdg is .Some(v) {
+        if !v.is_empty() { return Option.Some("$v/arbor/state.json") }
+    }
+    let home = env.get("HOME")
+    if home is .Some(h) {
+        if !h.is_empty() { return Option.Some("$h/.local/state/arbor/state.json") }
+    }
+    Option<str>.None
+}
+
+pub fn Settings.load_from(path: str) -> Settings needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return Settings.default() }
+    Settings.load_text(text)
+}
+
+pub fn Settings.load_text(text: str) -> Settings {
+    let s = Settings {}
+    let cur = std.json.Cursor.new(text)
+    let c = cur
+    let recents = try { c.opt_field("recents")? } catch { std.json.Bad { .. } => .None }
+    if recents is .Some(arr) {
+        let arr_cur = arr
+        while true {
+            let it = try { arr_cur.next_elem()? } catch { std.json.Bad { .. } => .None }
+            if it is .Some(elem) {
+                let v = try { elem.as_str()? } catch { std.json.Bad { .. } => "" }
+                if !v.is_empty() { s.recents.push(v) }
+            } else { break }
+        }
+    }
+    let ignored = try { c.opt_field("ignored")? } catch { std.json.Bad { .. } => .None }
+    if ignored is .Some(arr) {
+        let arr_cur2 = arr
+        while true {
+            let it = try { arr_cur2.next_elem()? } catch { std.json.Bad { .. } => .None }
+            if it is .Some(elem) {
+                let v = try { elem.as_str()? } catch { std.json.Bad { .. } => "" }
+                if !v.is_empty() { s.ignored.push(v) }
+            } else { break }
+        }
+    }
+    s.recursive_mounts = try { c.bool_or("recursive_mounts", false)? } catch { std.json.Bad { .. } => false }
+    s.show_chart = try { c.bool_or("show_chart", true)? } catch { std.json.Bad { .. } => true }
+    s.cache_scans = try { c.bool_or("cache_scans", true)? } catch { std.json.Bad { .. } => true }
+    let ws = try { c.opt_field("window_size")? } catch { std.json.Bad { .. } => .None }
+    if ws is .Some(obj) {
+        let w = try { obj.i64_or("width", 0i64)? } catch { std.json.Bad { .. } => 0i64 }
+        let h = try { obj.i64_or("height", 0i64)? } catch { std.json.Bad { .. } => 0i64 }
+        if w > 0i64 && h > 0i64 {
+            s.window_size = .Some(WindowSize { width: w.to_i32(), height: h.to_i32() })
+        }
+    }
+    s
+}
+
+pub fn Settings.save_to(s: Settings, path: str) -> bool needs { std.sys.Fs } {
+    let parent = parent_path(path)
+    if !parent.is_empty() {
+        try { std.sys.Fs.make_dir_all(parent)? } catch { std.sys.IoError { .. } => return false }
+    }
+    let text = std.json.encode_pretty(s)
+    try { std.sys.Fs.write_atomic(path, std.bytes.of_str(text))? } catch { std.sys.IoError { .. } => return false }
+    true
+}

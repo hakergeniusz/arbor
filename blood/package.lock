@@ -1,0 +1,47 @@
+Lock {
+  deps: [
+    LockedDep {
+      name: "adw"
+      url: "https://github.com/nskier/blood-gtk.git"
+      version: "0.4.0"
+      ref: "refs/tags/v0.4.0"
+      commit: "513d1b1ba3cc89c33e37b5826cf91f4ffdfccb89"
+      hash: "blake3:13878c98d3af2ce84f2b037b4f5cd1e9bd7e61a09d693ed85094e7e5c3febae0"
+      path: "pkg/adw"
+      deps: ["gobject", "gtk"]
+      allow_ffi: true
+    }
+    LockedDep {
+      name: "adw.app"
+      url: "https://github.com/nskier/blood-gtk.git"
+      version: "0.4.0"
+      ref: "refs/tags/v0.4.0"
+      commit: "513d1b1ba3cc89c33e37b5826cf91f4ffdfccb89"
+      hash: "blake3:b47d14fb265a06d3735e82962a7e0d8ad7a71a9b0728fef98dced0234c3fd1f9"
+      path: "pkg/adw.app"
+      deps: ["adw", "gobject", "gtk"]
+      allow_ffi: true
+    }
+    LockedDep {
+      name: "gobject"
+      url: "https://github.com/nskier/blood-gtk.git"
+      version: "0.4.0"
+      ref: "refs/tags/v0.4.0"
+      commit: "513d1b1ba3cc89c33e37b5826cf91f4ffdfccb89"
+      hash: "blake3:73805f63eb20f335485b1e516c6ea143f2767fcf8239dadd8ef56101ef6ea44b"
+      path: "pkg/gobject"
+      allow_ffi: true
+    }
+    LockedDep {
+      name: "gtk"
+      url: "https://github.com/nskier/blood-gtk.git"
+      version: "0.4.0"
+      ref: "refs/tags/v0.4.0"
+      commit: "513d1b1ba3cc89c33e37b5826cf91f4ffdfccb89"
+      hash: "blake3:aa6412fe10f7db5ac41027310ea7b6311d3abe17ca40d02c1e952b08c8c74ed7"
+      path: "pkg/gtk"
+      deps: ["gobject"]
+      allow_ffi: true
+    }
+  ]
+}
