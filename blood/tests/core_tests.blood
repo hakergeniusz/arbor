@@ -395,3 +395,13 @@ test "point_in_rect_bounds" {
     assert !point_in_rect(10.1f64, 5.0f64, 0.0f64, 0.0f64, 10.0f64, 10.0f64)
     assert !point_in_rect(5.0f64, -0.1f64, 0.0f64, 0.0f64, 10.0f64, 10.0f64)
 }
+
+
+test "shortcut_search_matches_labels_and_accels" {
+    assert shortcut_matches("", "Show Help", "F1")
+    assert shortcut_matches("help", "Show Help", "F1")
+    assert shortcut_matches("ctrl+q", "Quit", "Ctrl+Q")
+    assert shortcut_matches("refresh", "Refresh Current Location", "Ctrl+R")
+    assert !shortcut_matches("trash", "Show Help", "F1")
+    assert !shortcut_matches("F10", "Quit", "Ctrl+Q")
+}

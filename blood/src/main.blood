@@ -66,6 +66,8 @@ pub struct State {
     pub start_paths: Vec<str> = []
     pub expanded: Vec<str> = []
     pub selected_path: str = ""
+    pub hover_path: str = ""
+    pub shortcuts_search: str = ""
     pub sort_key: u8 = 1u8
     pub sort_desc: bool = true
     pub chart_mode: u8 = 0u8
@@ -99,6 +101,7 @@ pub enum Msg {
     OpenRowMenu
     OpenMainMenu
     CopyVersion
+    SetShortcutSearch { text: str }
     CrumbNavigate { path: str }
     RowMenuWake
     ChartClickWake
@@ -388,7 +391,11 @@ priv fn draw_rings_node(s: State, mut d: gtk.CanvasDraw, node: u64, names: [str]
         if sz == 0u64 { continue }
         let cspan = span_deg * (sz.to_f64() / total.to_f64())
         if cspan < 0.08 { continue }
-        let (cr, cg, cb) = palette_color(s, s.tree.nodes[ci].path.clone(), names)
+        let (cr0, cg0, cb0) = palette_color(s, s.tree.nodes[ci].path.clone(), names)
+        let hovered = s.hover_path == s.tree.nodes[ci].path
+        let cr = if hovered { std.f64.min(1.0, cr0 + 0.25) } else { cr0 }
+        let cg = if hovered { std.f64.min(1.0, cg0 + 0.25) } else { cg0 }
+        let cb = if hovered { std.f64.min(1.0, cb0 + 0.25) } else { cb0 }
         let col = gtk.Rgba { r: cr.to_f32(), g: cg.to_f32(), b: cb.to_f32(), a: 1.0f32 }
         let r = center_r + (depth.to_f32() + 0.5f32) * ring_w
         let gap = if cspan > 0.8 { 0.35f64 } else { 0.0f64 }
@@ -472,6 +479,65 @@ priv fn collect_treemap_hits(s: State, node: u64, x: f64, y: f64, w: f64, h: f64
             }
         }
         i += 1u64
+    }
+}
+
+priv fn ring_hit_rec(s: State, node: u64, depth: u64, start_deg: f64, span_deg: f64, angle: f64, band: u64) -> Option<str> {
+    if depth >= RING_BANDS || node >= s.tree.nodes.len() { return .None }
+    let kids = sort_children(s, s.tree.nodes[node].children.clone())
+    if kids.is_empty() { return .None }
+    let total = s.tree.nodes[node].size
+    if total == 0u64 || span_deg <= 0.0 { return .None }
+    let cur = start_deg
+    for ci in kids {
+        if ci >= s.tree.nodes.len() { continue }
+        let sz = s.tree.nodes[ci].size
+        if sz == 0u64 { continue }
+        let cspan = span_deg * (sz.to_f64() / total.to_f64())
+        if cspan < 0.08 { continue }
+        let gap = if cspan > 0.8 { 0.35f64 } else { 0.0f64 }
+        if depth == band {
+            if angle >= cur + gap && angle <= cur + cspan - gap {
+                return .Some(s.tree.nodes[ci].path.clone())
+            }
+        } else if depth + 1u64 < RING_BANDS {
+            let nested = ring_hit_rec(s, ci, depth + 1u64, cur, cspan, angle, band)
+            if nested is .Some(hit) { return .Some(hit) }
+        }
+        cur += cspan
+    }
+    .None
+}
+
+priv fn ring_hit(s: State, x: f64, y: f64) -> Option<str> {
+    let idx = Tree.find(s.tree, s.current) ?? return .None
+    let dx = x - 180.0f64
+    let dy = y - 180.0f64
+    let dist = std.f64.hypot(dx, dy)
+    let center_r = 34.4f64
+    let ring_w = 34.4f64
+    if dist < center_r || dist >= 172.0f64 { return .None }
+    let band = std.f64.floor((dist - center_r) / ring_w).to_u64()
+    if band >= RING_BANDS { return .None }
+    let angle = std.f64.rem_euclid(std.f64.atan2(dy, dx) * 180.0 / std.f64.PI + 90.0, 360.0)
+    ring_hit_rec(s, idx, 0u64, 0.0f64, 360.0f64, angle, band)
+}
+
+priv fn handle_chart_hover(mut s: State) needs { fsx.Sys, gioextra.Sys } {
+    match gioextra.take_chart_hover() {
+        .Some((x, y, w, h, active)) => {
+            if s.view != 1u8 || s.chart_mode != 0u8 { return }
+            let next = if active {
+                let sx = if w > 0i32 { x * 360.0f64 / w.to_f64() } else { x }
+                let sy = if h > 0i32 { y * 360.0f64 / h.to_f64() } else { y }
+                ring_hit(s, sx, sy) ?? ""
+            } else { "" }
+            if next != s.hover_path {
+                s.hover_path = next
+                build_canvas(mut s)
+            }
+        }
+        .None => ()
     }
 }
 
@@ -613,6 +679,7 @@ priv fn start_scan(mut s: State, path: str, use_cache: bool, mut cmds: adw.app.C
     s.root = path.clone()
     s.current = path.clone()
     s.selected_path = ""
+    s.hover_path = ""
     s.expanded.clear()
     s.view = 1u8
     s.undo_original = ""
@@ -932,6 +999,13 @@ priv fn handle_row_action(mut s: State, mut cmds: adw.app.Cmds<Msg>)
     }
 }
 
+fn shortcut_matches(query: str, label: str, accel: str) -> bool {
+    let q = std.text.ascii_lower_str(query.trim().clone())
+    if q.is_empty() { return true }
+    let hay = std.text.ascii_lower_str("${label} ${accel}")
+    hay.contains(q)
+}
+
 pub fn draw(s: State, mut v: adw.app.View<Msg>) {
     v.on_wake(WAKE_SCAN, { _ => .ScanWake })
     v.on_wake(WAKE_ROW_MENU, { _ => .RowMenuWake })
@@ -993,36 +1067,48 @@ pub fn draw(s: State, mut v: adw.app.View<Msg>) {
         v.toolbar_view("shortcuts_tv", "Keyboard Shortcuts", "Arbor") { mut v =>
             v.header_button_start("shortcuts_back", "go-previous-symbolic", "Back", .CloseSubPage)
             v.vbox("shortcuts_body", 12i32) { mut v =>
-                v.heading("General")
-                v.listbox_static("shortcuts_general", .None) { mut v =>
-                    v.kv_row("F1", "Show Help", "F1")
-                    v.kv_row("F10", "Open Main Menu", "F10")
-                    v.kv_row("Ctrl+Q", "Quit", "Ctrl+Q")
-                    v.kv_row("Ctrl+?", "Show Keyboard Shortcuts", "Ctrl+?")
-                    v.kv_row("Ctrl+,", "Show Preferences", "Ctrl+,")
+                v.search_entry("shortcuts_search", "Search shortcuts", s.shortcuts_search.clone(), { text =>
+                    .SetShortcutSearch { text: text.clone() }
+                })
+                let q = s.shortcuts_search.clone()
+                if shortcut_matches(q.clone(), "Show Help", "F1") || shortcut_matches(q.clone(), "Open Main Menu", "F10") || shortcut_matches(q.clone(), "Quit", "Ctrl+Q") || shortcut_matches(q.clone(), "Show Keyboard Shortcuts", "Ctrl+?") || shortcut_matches(q.clone(), "Show Preferences", "Ctrl+,") {
+                    v.heading("General")
+                    v.listbox_static("shortcuts_general", .None) { mut v =>
+                        if shortcut_matches(q.clone(), "Show Help", "F1") { v.kv_row("F1", "Show Help", "F1") }
+                        if shortcut_matches(q.clone(), "Open Main Menu", "F10") { v.kv_row("F10", "Open Main Menu", "F10") }
+                        if shortcut_matches(q.clone(), "Quit", "Ctrl+Q") { v.kv_row("Ctrl+Q", "Quit", "Ctrl+Q") }
+                        if shortcut_matches(q.clone(), "Show Keyboard Shortcuts", "Ctrl+?") { v.kv_row("Ctrl+?", "Show Keyboard Shortcuts", "Ctrl+?") }
+                        if shortcut_matches(q.clone(), "Show Preferences", "Ctrl+,") { v.kv_row("Ctrl+,", "Show Preferences", "Ctrl+,") }
+                    }
+                    v.css("boxed-list")
                 }
-                v.css("boxed-list")
-                v.heading("Scanning")
-                v.listbox_static("shortcuts_scanning", .None) { mut v =>
-                    v.kv_row("Ctrl+O", "Scan Folder", "Ctrl+O")
-                    v.kv_row("Ctrl+R", "Refresh Current Location", "Ctrl+R")
+                if shortcut_matches(q.clone(), "Scan Folder", "Ctrl+O") || shortcut_matches(q.clone(), "Refresh Current Location", "Ctrl+R") {
+                    v.heading("Scanning")
+                    v.listbox_static("shortcuts_scanning", .None) { mut v =>
+                        if shortcut_matches(q.clone(), "Scan Folder", "Ctrl+O") { v.kv_row("Ctrl+O", "Scan Folder", "Ctrl+O") }
+                        if shortcut_matches(q.clone(), "Refresh Current Location", "Ctrl+R") { v.kv_row("Ctrl+R", "Refresh Current Location", "Ctrl+R") }
+                    }
+                    v.css("boxed-list")
                 }
-                v.css("boxed-list")
-                v.heading("Item Actions")
-                v.listbox_static("shortcuts_actions", .None) { mut v =>
-                    v.kv_row("Ctrl+Enter", "Open Selected Item", "Ctrl+Enter")
-                    v.kv_row("Ctrl+C", "Copy Path to Clipboard", "Ctrl+C")
-                    v.kv_row("Ctrl+Delete", "Move Selected Item to Trash", "Ctrl+Delete")
+                if shortcut_matches(q.clone(), "Open Selected Item", "Ctrl+Enter") || shortcut_matches(q.clone(), "Copy Path to Clipboard", "Ctrl+C") || shortcut_matches(q.clone(), "Move Selected Item to Trash", "Ctrl+Delete") {
+                    v.heading("Item Actions")
+                    v.listbox_static("shortcuts_actions", .None) { mut v =>
+                        if shortcut_matches(q.clone(), "Open Selected Item", "Ctrl+Enter") { v.kv_row("Ctrl+Enter", "Open Selected Item", "Ctrl+Enter") }
+                        if shortcut_matches(q.clone(), "Copy Path to Clipboard", "Ctrl+C") { v.kv_row("Ctrl+C", "Copy Path to Clipboard", "Ctrl+C") }
+                        if shortcut_matches(q.clone(), "Move Selected Item to Trash", "Ctrl+Delete") { v.kv_row("Ctrl+Delete", "Move Selected Item to Trash", "Ctrl+Delete") }
+                    }
+                    v.css("boxed-list")
                 }
-                v.css("boxed-list")
-                v.heading("Navigation")
-                v.listbox_static("shortcuts_navigation", .None) { mut v =>
-                    v.kv_row("Escape", "Go Back", "Escape")
-                    v.kv_row("↑/↓", "Move Selection", "Up / Down")
-                    v.kv_row("Enter/Space", "Activate Selected Row", "Return / space")
-                    v.kv_row("Shift+F10", "Open Item Context Menu", "Shift+F10 / Menu")
+                if shortcut_matches(q.clone(), "Go Back", "Escape") || shortcut_matches(q.clone(), "Move Selection", "Up / Down") || shortcut_matches(q.clone(), "Activate Selected Row", "Return / space") || shortcut_matches(q.clone(), "Open Item Context Menu", "Shift+F10 / Menu") {
+                    v.heading("Navigation")
+                    v.listbox_static("shortcuts_navigation", .None) { mut v =>
+                        if shortcut_matches(q.clone(), "Go Back", "Escape") { v.kv_row("Escape", "Go Back", "Escape") }
+                        if shortcut_matches(q.clone(), "Move Selection", "Up / Down") { v.kv_row("↑/↓", "Move Selection", "Up / Down") }
+                        if shortcut_matches(q.clone(), "Activate Selected Row", "Return / space") { v.kv_row("Enter/Space", "Activate Selected Row", "Return / space") }
+                        if shortcut_matches(q.clone(), "Open Item Context Menu", "Shift+F10 / Menu") { v.kv_row("Shift+F10", "Open Item Context Menu", "Shift+F10 / Menu") }
+                    }
+                    v.css("boxed-list")
                 }
-                v.css("boxed-list")
             }
             v.margin_all(24i32)
         }
@@ -1317,6 +1403,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: adw.app.Cmds<Msg>)
             let _ = gioextra.clipboard_set_text(VERSION_LABEL)
             cmds.toast("Copied to clipboard", 2u32)
         }
+        .SetShortcutSearch { text } => s.shortcuts_search = text.clone()
         .ToggleExpand { path } => {
             let kept: Vec<str> = []
             let had = is_expanded(s, path)
@@ -1352,6 +1439,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: adw.app.Cmds<Msg>)
                     s.view = 0u8
                     s.rows.clear()
                     s.selected_path = ""
+                    s.hover_path = ""
                 } else {
                     s.current = parent_path(s.current)
                     if !path_starts_with(s.current, s.root) { s.current = s.root.clone() }
@@ -1372,7 +1460,10 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: adw.app.Cmds<Msg>)
         .AskTrash => ask_trash(mut s, mut cmds)
         .CrumbNavigate { path } => navigate_crumb(mut s, path, mut cmds)
         .RowMenuWake => handle_row_action(mut s, mut cmds)
-        .ChartClickWake => handle_chart_click(mut s)
+        .ChartClickWake => {
+            handle_chart_click(mut s)
+            handle_chart_hover(mut s)
+        }
         .ConfirmTrash => {
             if !s.selected_path.is_empty() {
                 let path = s.selected_path.clone()

@@ -68,6 +68,7 @@ extern GtkWidget *gtk_widget_get_first_child(GtkWidget *widget);
 extern GtkWidget *gtk_widget_get_next_sibling(GtkWidget *widget);
 extern void gtk_menu_button_popup(void *menu_button);
 extern unsigned int g_timeout_add(unsigned int interval, int (*function)(void *), void *data);
+extern GtkEventController *gtk_event_controller_motion_new(void);
 extern gboolean gtk_widget_has_css_class(GtkWidget *widget, const char *name);
 extern void gtk_widget_add_css_class(GtkWidget *widget, const char *name);
 extern char *gtk_widget_get_tooltip_text(GtkWidget *widget);
@@ -223,6 +224,12 @@ static int32_t g_click_w = 0;
 static int32_t g_click_h = 0;
 static int32_t g_click_n = 0;
 static int g_click_ready = 0;
+static double g_hover_x = 0.0;
+static double g_hover_y = 0.0;
+static int32_t g_hover_w = 0;
+static int32_t g_hover_h = 0;
+static int32_t g_hover_active = 0;
+static int g_hover_ready = 0;
 static int32_t g_last_width = 0;
 static int32_t g_last_height = 0;
 
@@ -395,6 +402,27 @@ static void on_chart_pressed(void *gesture, int n_press, double x, double y, voi
     if (g_chart_wake_tag != 0) (void)blood_gobj_idle_wake(g_chart_wake_tag, 0);
 }
 
+static void on_chart_motion(void *controller, double x, double y, void *user_data) {
+    (void)controller;
+    GtkWidget *chart = (GtkWidget *)user_data;
+    if (!chart) return;
+    g_hover_x = x;
+    g_hover_y = y;
+    g_hover_w = (int32_t)gtk_widget_get_width(chart);
+    g_hover_h = (int32_t)gtk_widget_get_height(chart);
+    g_hover_active = 1;
+    g_hover_ready = 1;
+    if (g_chart_wake_tag != 0) (void)blood_gobj_idle_wake(g_chart_wake_tag, 0);
+}
+
+static void on_chart_leave(void *controller, void *user_data) {
+    (void)controller;
+    (void)user_data;
+    g_hover_active = 0;
+    g_hover_ready = 1;
+    if (g_chart_wake_tag != 0) (void)blood_gobj_idle_wake(g_chart_wake_tag, 0);
+}
+
 static int ensure_chart_gesture_cb(void *data) {
     (void)data;
     if (!g_main_window) return 1;
@@ -411,6 +439,13 @@ static int ensure_chart_gesture_cb(void *data) {
         gtk_event_controller_set_propagation_phase((GtkEventController *)gesture, 1); // CAPTURE
         g_signal_connect_data(gesture, "pressed", (void (*)(void))on_chart_pressed, chart, NULL, 0);
         gtk_widget_add_controller(chart, (GtkEventController *)gesture);
+    }
+    GtkEventController *motion = gtk_event_controller_motion_new();
+    if (motion) {
+        gtk_event_controller_set_propagation_phase(motion, 1); // CAPTURE
+        g_signal_connect_data(motion, "motion", (void (*)(void))on_chart_motion, chart, NULL, 0);
+        g_signal_connect_data(motion, "leave", (void (*)(void))on_chart_leave, chart, NULL, 0);
+        gtk_widget_add_controller(chart, motion);
     }
     return 1;
 }
@@ -433,6 +468,17 @@ int32_t blood_gioextra_take_chart_click(double *x, double *y, int32_t *w, int32_
     *h = g_click_h;
     *n = g_click_n;
     g_click_ready = 0;
+    return 1;
+}
+
+int32_t blood_gioextra_take_chart_hover(double *x, double *y, int32_t *w, int32_t *h, int32_t *active) {
+    if (!g_hover_ready || !x || !y || !w || !h || !active) return 0;
+    *x = g_hover_x;
+    *y = g_hover_y;
+    *w = g_hover_w;
+    *h = g_hover_h;
+    *active = g_hover_active;
+    g_hover_ready = 0;
     return 1;
 }
 
