@@ -1124,7 +1124,7 @@ pub fn draw(s: State, mut v: adw.app.View<Msg>) {
                     v.caption("See where your disk space grows")
                     v.button("about_version", "Version ${VERSION_LABEL} (Blood beta)", .CopyVersion)
                     v.css("pill")
-                    v.caption("MITNC-1.0 Blood fork; original MIT notices preserved")
+                    v.caption("MITNC-1.0-Contributor Blood fork; original MIT notices preserved")
                 }
                 v.listbox_static("about_list", .None) { mut v =>
                     v.action_row("about_website", "Website", HELP_URL.clone(), .Menu { action: "help" })
