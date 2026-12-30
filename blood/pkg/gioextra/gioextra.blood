@@ -51,6 +51,32 @@ pub extern service Sys {
     fn take_row_click(out: [u8]) -> i64 = "blood_gioextra_take_row_click"
     fn set_window_title(title: std.ffi.CStr) -> i32 = "blood_gioextra_set_window_title"
     fn present_window() -> i32 = "blood_gioextra_present_window"
+    fn present_about(version: std.ffi.CStr, icon: std.ffi.CStr, comments: std.ffi.CStr, website: std.ffi.CStr, issues: std.ffi.CStr, credits: std.ffi.CStr, legal: std.ffi.CStr) -> i32 = "blood_gioextra_present_about"
+    fn present_shortcuts() -> i32 = "blood_gioextra_present_shortcuts"
+    fn present_preferences(show_chart: i32, cache_scans: i32, recursive: i32, prefs_wake: u32, folder_wake: u32) -> i32 = "blood_gioextra_present_preferences"
+    fn prefs_add_ignore(path: std.ffi.CStr) -> i32 = "blood_gioextra_prefs_add_ignore"
+    fn prefs_add_add_button() -> i32 = "blood_gioextra_prefs_add_add_button"
+    fn prefs_take(mut kind: i32, mut value: i32, out: [u8]) -> i64 = "blood_gioextra_prefs_take"
+    fn choose_folder(title: std.ffi.CStr, recursive: i32, purpose: i32, wake_tag: u32) -> i32 = "blood_gioextra_choose_folder"
+    fn folder_take(mut purpose: i32, mut status: i32, mut recursive: i32, out: [u8]) -> i64 = "blood_gioextra_folder_take"
+    fn modal_is_open() -> i32 = "blood_gioextra_modal_is_open"
+}
+
+/// One drained preferences-dialog event (kind: 1 chart, 2 cache, 3 recursive,
+/// 4 ignore added, 5 ignore removed). `path` is set for ignore events.
+pub struct PrefEvent {
+    pub kind: i32
+    pub value: bool
+    pub path: str
+}
+
+/// Result of the custom folder chooser. `status`: 1 chosen directory,
+/// 2 confirmed path that is not a directory. `purpose`: 0 scan, 1 ignore.
+pub struct FolderOutcome {
+    pub purpose: i32
+    pub status: i32
+    pub recursive: bool
+    pub path: str
 }
 
 priv fn to_cstr(s: str) -> std.ffi.CStr needs { std.mem.Arena } {
@@ -270,4 +296,82 @@ pub fn set_window_title(title: str) -> bool needs { Sys } {
 /// Present/raise the main window (forwarded no-argument launch).
 pub fn present_window() -> bool needs { Sys } {
     Sys.present_window() != 0i32
+}
+
+/// Present the native AdwAboutDialog with the Blood fork's links/credits.
+pub fn present_about(version: str, icon: str, comments: str, website: str, issues: str, credits: str, legal: str) -> bool needs { Sys } {
+    provide { std.mem.Arena } {
+        Sys.present_about(to_cstr(version), to_cstr(icon), to_cstr(comments), to_cstr(website), to_cstr(issues), to_cstr(credits), to_cstr(legal)) != 0i32
+    }
+}
+
+/// Present the native AdwShortcutsDialog (built in the shim, search included).
+pub fn present_shortcuts() -> bool needs { Sys } {
+    Sys.present_shortcuts() != 0i32
+}
+
+/// Present the native AdwPreferencesDialog. Existing ignore rows are added
+/// afterwards with `prefs_add_ignore`, then `prefs_add_add_button`.
+pub fn present_preferences(show_chart: bool, cache_scans: bool, recursive: bool, prefs_wake: u32, folder_wake: u32) -> bool needs { Sys } {
+    Sys.present_preferences(
+        if show_chart { 1i32 } else { 0i32 },
+        if cache_scans { 1i32 } else { 0i32 },
+        if recursive { 1i32 } else { 0i32 },
+        prefs_wake,
+        folder_wake,
+    ) != 0i32
+}
+
+/// Append one existing ignored-location row to the open preferences dialog.
+pub fn prefs_add_ignore(path: str) -> bool needs { Sys } {
+    provide { std.mem.Arena } { Sys.prefs_add_ignore(to_cstr(path)) != 0i32 }
+}
+
+/// Append the "+ Add Location" button as the last row of the ignore group.
+pub fn prefs_add_add_button() -> bool needs { Sys } {
+    Sys.prefs_add_add_button() != 0i32
+}
+
+/// Drain one preferences-dialog event; .None when the queue is empty.
+pub fn prefs_take() -> Option<PrefEvent> needs { Sys } {
+    let buf: [u8] = [0u8; 4096u64]
+    let kind = 0i32
+    let value = 0i32
+    let n = Sys.prefs_take(mut kind, mut value, buf)
+    if n < 0i64 { return .None }
+    let path = if n > 0i64 {
+        try { std.text.from_utf8_slice(buf[0u64..n.to_u64()])? } catch { std.Malformed { .. } => "" }
+    } else {
+        ""
+    }
+    .Some(PrefEvent { kind, value: value != 0i32, path })
+}
+
+/// Open the folder chooser window with the mount-points checkbox preset.
+/// `purpose` is echoed back in the outcome (0 scan, 1 ignore location).
+pub fn choose_folder(title: str, recursive: bool, purpose: i32, wake_tag: u32) -> bool needs { Sys } {
+    provide { std.mem.Arena } {
+        Sys.choose_folder(to_cstr(title), if recursive { 1i32 } else { 0i32 }, purpose, wake_tag) != 0i32
+    }
+}
+
+/// Take the next completed chooser outcome; .None when nothing is pending.
+pub fn folder_take() -> Option<FolderOutcome> needs { Sys } {
+    let buf: [u8] = [0u8; 4096u64]
+    let purpose = 0i32
+    let status = 0i32
+    let recursive = 0i32
+    let n = Sys.folder_take(mut purpose, mut status, mut recursive, buf)
+    if n < 0i64 { return .None }
+    let path = if n > 0i64 {
+        try { std.text.from_utf8_slice(buf[0u64..n.to_u64()])? } catch { std.Malformed { .. } => "" }
+    } else {
+        ""
+    }
+    .Some(FolderOutcome { purpose, status, recursive: recursive != 0i32, path })
+}
+
+/// True while a shim-presented dialog or chooser window is open.
+pub fn modal_is_open() -> bool needs { Sys } {
+    Sys.modal_is_open() != 0i32
 }

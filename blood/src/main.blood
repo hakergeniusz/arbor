@@ -18,6 +18,8 @@ priv const WAKE_UNDO_TOAST: u32 = 6u32
 priv const WAKE_ROW_CLICK: u32 = 7u32
 priv const WAKE_TRASH_CONFIRM: u32 = 8u32
 priv const WAKE_MONITOR: u32 = 9u32
+priv const WAKE_PREFS: u32 = 10u32
+priv const WAKE_FOLDER: u32 = 11u32
 
 const MENU_ITEMS: [adw.app.MenuItem; 6] = [
     adw.app.MenuItem { label: "Scan Folder…", action: "scan_folder", accel: "<Control>o" },
@@ -87,7 +89,6 @@ pub struct State {
     pub expanded: Vec<str> = []
     pub selected_path: str = ""
     pub hover_path: str = ""
-    pub shortcuts_search: str = ""
     pub sort_key: u8 = 1u8
     pub sort_desc: bool = true
     pub chart_mode: u8 = 0u8
@@ -131,8 +132,6 @@ pub enum Msg {
     ActivateSelected
     OpenRowMenu
     OpenMainMenu
-    CopyVersion
-    SetShortcutSearch { text: str }
     CrumbNavigate { path: str }
     RowMenuWake
     ChartClickWake
@@ -157,13 +156,9 @@ pub enum Msg {
     AddIgnore
     ClearRecents
     Menu { action: str }
-    FileDone { tag: str, res: adw.app.FileResult }
     StartActivate { index: i32 }
-    OpenPrefs
-    CloseSubPage
-    SetShowChart { value: bool }
-    SetCache { value: bool }
-    SetRecursive { value: bool }
+    PrefsWake
+    FolderWake
     Quit
     ScanWake
     CancelScan
@@ -1225,11 +1220,13 @@ pub fn draw(s: State, mut v: adw.app.View<Msg>) {
     v.on_wake(WAKE_ROW_CLICK, { _ => .RowClickWake })
     v.on_wake(WAKE_TRASH_CONFIRM, { _ => .TrashConfirmWake })
     v.on_wake(WAKE_MONITOR, { _ => .MonitorWake })
+    v.on_wake(WAKE_PREFS, { _ => .PrefsWake })
+    v.on_wake(WAKE_FOLDER, { _ => .FolderWake })
     v.on_file_result("scan", { r => .FileDone { tag: "scan", res: r.clone() } })
     v.on_file_result("ignore", { r => .FileDone { tag: "ignore", res: r.clone() } })
     v.shortcut("scan", "<Control>o", .Menu { action: "scan_folder" })
     v.shortcut("refresh", "<Control>r", .Rescan)
-    v.shortcut("prefs", "<Control>comma", .OpenPrefs)
+    v.shortcut("prefs", "<Control>comma", .Menu { action: "preferences" })
     v.shortcut("shortcuts", "<Control>question", .Menu { action: "shortcuts" })
     v.shortcut("help", "F1", .Menu { action: "help" })
     v.shortcut("quit", "<Control>q", .Quit)
@@ -1245,114 +1242,6 @@ pub fn draw(s: State, mut v: adw.app.View<Msg>) {
     v.shortcut("item_menu_key", "Menu", .OpenRowMenu)
     v.shortcut("main_menu", "F10", .OpenMainMenu)
 
-    if s.view == 2u8 {
-        v.toolbar_view("prefs_tv", "Preferences", "Arbor") { mut v =>
-            v.header_button_start("prefs_back", "go-previous-symbolic", "Back", .CloseSubPage)
-            v.prefs { mut v =>
-                v.section("Chart", "") { mut v =>
-                    v.switch_row("show_chart_sw", "Show chart", "Display the rings and treemap pane beside the item list", s.show_chart, { val => .SetShowChart { value: val } })
-                }
-                v.section("Scanning", "") { mut v =>
-                    v.switch_row("cache_sw", "Cache scan results", "Re-open recent folders instantly; Refresh re-scans without using the cache", s.cache_scans, { val => .SetCache { value: val } })
-                    v.switch_row("recursive_sw", "Recursively analyze mount points", "Cross filesystem boundaries while scanning", s.settings.recursive_mounts, { val => .SetRecursive { value: val } })
-                }
-                v.section("Locations to Ignore", "Ignored locations are excluded from scans.") { mut v =>
-                    if s.settings.ignored.is_empty() {
-                        v.caption("No ignored locations")
-                    }
-                    let i: u64 = 0u64
-                    while i < s.settings.ignored.len() {
-                        let p = s.settings.ignored[i].clone()
-                        v.hbox("ignore_row_${i}", 6i32) { mut v =>
-                            v.label("ignore_path_${i}", p.clone())
-                            v.hexpand(true)
-                            v.danger_pill("Remove", .RemoveIgnore { index: i.to_u32() })
-                        }
-                        v.margin_all(4i32)
-                        i += 1u64
-                    }
-                    v.action_row("add_ignore", "+ Add Location", "Choose a folder to exclude from scans", .AddIgnore)
-                }
-            }
-        }
-        return
-    }
-    if s.view == 3u8 {
-        v.toolbar_view("shortcuts_tv", "Keyboard Shortcuts", "Arbor") { mut v =>
-            v.header_button_start("shortcuts_back", "go-previous-symbolic", "Back", .CloseSubPage)
-            v.vbox("shortcuts_body", 12i32) { mut v =>
-                v.search_entry("shortcuts_search", "Search shortcuts", s.shortcuts_search.clone(), { text =>
-                    .SetShortcutSearch { text: text.clone() }
-                })
-                let q = s.shortcuts_search.clone()
-                if shortcut_matches(q.clone(), "Show Help", "F1") || shortcut_matches(q.clone(), "Open Main Menu", "F10") || shortcut_matches(q.clone(), "Quit", "Ctrl+Q") || shortcut_matches(q.clone(), "Show Keyboard Shortcuts", "Ctrl+?") || shortcut_matches(q.clone(), "Show Preferences", "Ctrl+,") {
-                    v.heading("General")
-                    v.listbox_static("shortcuts_general", .None) { mut v =>
-                        if shortcut_matches(q.clone(), "Show Help", "F1") { v.kv_row("F1", "Show Help", "F1") }
-                        if shortcut_matches(q.clone(), "Open Main Menu", "F10") { v.kv_row("F10", "Open Main Menu", "F10") }
-                        if shortcut_matches(q.clone(), "Quit", "Ctrl+Q") { v.kv_row("Ctrl+Q", "Quit", "Ctrl+Q") }
-                        if shortcut_matches(q.clone(), "Show Keyboard Shortcuts", "Ctrl+?") { v.kv_row("Ctrl+?", "Show Keyboard Shortcuts", "Ctrl+?") }
-                        if shortcut_matches(q.clone(), "Show Preferences", "Ctrl+,") { v.kv_row("Ctrl+,", "Show Preferences", "Ctrl+,") }
-                    }
-                    v.css("boxed-list")
-                }
-                if shortcut_matches(q.clone(), "Scan Folder", "Ctrl+O") || shortcut_matches(q.clone(), "Refresh Current Location", "Ctrl+R") {
-                    v.heading("Scanning")
-                    v.listbox_static("shortcuts_scanning", .None) { mut v =>
-                        if shortcut_matches(q.clone(), "Scan Folder", "Ctrl+O") { v.kv_row("Ctrl+O", "Scan Folder", "Ctrl+O") }
-                        if shortcut_matches(q.clone(), "Refresh Current Location", "Ctrl+R") { v.kv_row("Ctrl+R", "Refresh Current Location", "Ctrl+R") }
-                    }
-                    v.css("boxed-list")
-                }
-                if shortcut_matches(q.clone(), "Open Selected Item", "Ctrl+Enter") || shortcut_matches(q.clone(), "Copy Path to Clipboard", "Ctrl+C") || shortcut_matches(q.clone(), "Move Selected Item to Trash", "Ctrl+Delete") {
-                    v.heading("Item Actions")
-                    v.listbox_static("shortcuts_actions", .None) { mut v =>
-                        if shortcut_matches(q.clone(), "Open Selected Item", "Ctrl+Enter") { v.kv_row("Ctrl+Enter", "Open Selected Item", "Ctrl+Enter") }
-                        if shortcut_matches(q.clone(), "Copy Path to Clipboard", "Ctrl+C") { v.kv_row("Ctrl+C", "Copy Path to Clipboard", "Ctrl+C") }
-                        if shortcut_matches(q.clone(), "Move Selected Item to Trash", "Ctrl+Delete") { v.kv_row("Ctrl+Delete", "Move Selected Item to Trash", "Ctrl+Delete") }
-                    }
-                    v.css("boxed-list")
-                }
-                if shortcut_matches(q.clone(), "Go Back", "Escape") || shortcut_matches(q.clone(), "Move Selection", "Up / Down") || shortcut_matches(q.clone(), "Activate Selected Row", "Return / space") || shortcut_matches(q.clone(), "Open Item Context Menu", "Shift+F10 / Menu") {
-                    v.heading("Navigation")
-                    v.listbox_static("shortcuts_navigation", .None) { mut v =>
-                        if shortcut_matches(q.clone(), "Go Back", "Escape") { v.kv_row("Escape", "Go Back", "Escape") }
-                        if shortcut_matches(q.clone(), "Move Selection", "Up / Down") { v.kv_row("↑/↓", "Move Selection", "Up / Down") }
-                        if shortcut_matches(q.clone(), "Activate Selected Row", "Return / space") { v.kv_row("Enter/Space", "Activate Selected Row", "Return / space") }
-                        if shortcut_matches(q.clone(), "Open Item Context Menu", "Shift+F10 / Menu") { v.kv_row("Shift+F10", "Open Item Context Menu", "Shift+F10 / Menu") }
-                    }
-                    v.css("boxed-list")
-                }
-            }
-            v.margin_all(24i32)
-        }
-        return
-    }
-    if s.view == 4u8 {
-        v.toolbar_view("about_tv", "About Arbor", "Arbor") { mut v =>
-            v.header_button_start("about_back", "go-previous-symbolic", "Back", .CloseSubPage)
-            v.vbox("about_body", 10i32) { mut v =>
-                v.vbox("about_head", 8i32) { mut v =>
-                    v.image("about_icon", BLOOD_APP_ID.clone(), 96i32)
-                    v.heading("Arbor")
-                    v.caption("See where your disk space grows")
-                    v.button("about_version", "Version ${VERSION_LABEL} (Blood beta)", .CopyVersion)
-                    v.css("pill")
-                    v.caption("MITNC-1.0-Contributor Blood fork; original MIT notices preserved")
-                }
-                v.listbox_static("about_list", .None) { mut v =>
-                    v.action_row("about_website", "Website", HELP_URL.clone(), .Menu { action: "help" })
-                    v.action_row("about_issues", "Report an Issue", ISSUES_URL.clone(), .Menu { action: "issues" })
-                    v.action_row("about_credits", "Credits", "Third-party licenses", .Menu { action: "credits" })
-                    v.action_row("about_legal", "Legal", "License and notices", .Menu { action: "legal" })
-                    v.action_row("about_dev", "Developer", "hakergeniusz", .Noop)
-                }
-                v.css("boxed-list")
-            }
-            v.margin_all(16i32)
-        }
-        return
-    }
     if s.view == 0u8 {
         v.toolbar_view("start_tv", "Devices & Locations", "") { mut v =>
             v.header_end { mut v =>
@@ -1647,11 +1536,6 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: adw.app.Cmds<Msg>)
         .OpenMainMenu => {
             let _ = gioextra.popup_main_menu()
         }
-        .CopyVersion => {
-            let _ = gioextra.clipboard_set_text(VERSION_LABEL)
-            cmds.toast("Copied to clipboard", 2u32)
-        }
-        .SetShortcutSearch { text } => s.shortcuts_search = text.clone()
         .ToggleExpand { path } => {
             let kept: Vec<str> = []
             let had = is_expanded(s, path)
@@ -1681,7 +1565,11 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: adw.app.Cmds<Msg>)
             build_canvas(mut s)
         }
         .Back => {
-            if s.view == 1u8 {
+            // A native dialog/chooser owns input while open; GTK/Escape closes
+            // it itself, so the main-window Back action must not navigate.
+            if gioextra.modal_is_open() {
+                ()
+            } else if s.view == 1u8 {
                 if s.current == s.root || s.root.is_empty() {
                     cancel_running_scan(mut s)
                     gioextra.watch_cancel()
@@ -1696,10 +1584,8 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: adw.app.Cmds<Msg>)
                     build_rows(mut s)
                     build_canvas(mut s)
                 }
-            } else if s.view != 0u8 { s.view = 0u8 }
+            }
         }
-        .CloseSubPage => s.view = 0u8
-        .OpenPrefs => s.view = 2u8
         .Rescan => request_refresh(mut s, mut cmds),
         .Home => {
             gioextra.watch_cancel()
@@ -1764,41 +1650,63 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: adw.app.Cmds<Msg>)
                 save_settings(s)
             }
         }
-        .AddIgnore => { cmds.select_folder("ignore", "Select Location to Ignore") }
+        .AddIgnore => {
+            let _ = gioextra.choose_folder("Select Location to Ignore", false, 1i32, WAKE_FOLDER)
+        }
         .ClearRecents => {
             s.settings.clear_recents()
             save_settings(s)
             rebuild_start_paths(mut s)
         }
-        .SetShowChart { value } => {
-            s.show_chart = value
-            s.settings.show_chart = value
-            save_settings(s)
-        }
-        .SetCache { value } => {
-            s.cache_scans = value
-            s.settings.cache_scans = value
-            save_settings(s)
-        }
-        .SetRecursive { value } => {
-            s.settings.recursive_mounts = value
-            save_settings(s)
+        .PrefsWake => {
+            // The native preferences dialog queues one event per switch toggle
+            // or ignore-row add/remove; drain the whole queue before re-render.
+            while true {
+                match gioextra.prefs_take() {
+                    .Some(ev) => {
+                        if ev.kind == 1i32 {
+                            s.show_chart = ev.value
+                            s.settings.show_chart = ev.value
+                            save_settings(s)
+                        } else if ev.kind == 2i32 {
+                            s.cache_scans = ev.value
+                            s.settings.cache_scans = ev.value
+                            save_settings(s)
+                        } else if ev.kind == 3i32 {
+                            s.settings.recursive_mounts = ev.value
+                            save_settings(s)
+                        } else if ev.kind == 4i32 {
+                            s.settings.add_ignored(ev.path)
+                            save_settings(s)
+                        } else if ev.kind == 5i32 {
+                            s.settings.remove_ignored(ev.path)
+                            save_settings(s)
+                        }
+                    }
+                    .None => break
+                }
+            }
         }
         .Menu { action } => {
             if action == "scan_folder" {
-                cmds.select_folder("scan", "Select Folder")
+                let _ = gioextra.choose_folder("Select Folder", s.settings.recursive_mounts, 0i32, WAKE_FOLDER)
             } else if action == "clear_recents" {
                 s.settings.clear_recents()
                 save_settings(s)
                 rebuild_start_paths(mut s)
             } else if action == "preferences" {
-                s.view = 2u8
+                let _ = gioextra.present_preferences(s.show_chart, s.cache_scans, s.settings.recursive_mounts, WAKE_PREFS, WAKE_FOLDER)
+                for ig in s.settings.ignored {
+                    let _ = gioextra.prefs_add_ignore(ig.clone())
+                }
+                let _ = gioextra.prefs_add_add_button()
             } else if action == "shortcuts" {
-                s.view = 3u8
+                let _ = gioextra.present_shortcuts()
             } else if action == "help" {
                 if !gioextra.open_uri(HELP_URL) { cmds.toast("Failed to open help", 3u32) }
             } else if action == "about" {
-                s.view = 4u8
+                let comments = "See where your disk space grows. Blood beta, MITNC-1.0-Contributor; original MIT notices preserved."
+                let _ = gioextra.present_about(VERSION_LABEL, BLOOD_APP_ID, comments, HELP_URL, ISSUES_URL, CREDITS_URL, LEGAL_URL)
             } else if action == "issues" {
                 let _ = gioextra.open_uri(ISSUES_URL)
             } else if action == "credits" {
@@ -1807,21 +1715,28 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: adw.app.Cmds<Msg>)
                 let _ = gioextra.open_uri(LEGAL_URL)
             }
         }
-        .FileDone { tag, res } => {
-            match res {
-                .Chosen { path } => {
-                    let is_dir = match fsx.lstat(path) { .Some(st) => st.is_dir != 0i32, .None => false }
-                    if !is_dir {
-                        cmds.toast("“${path}” is not a valid folder", 3u32)
-                    } else if tag == "ignore" {
-                        s.settings.add_ignored(path)
-                        save_settings(s)
-                    } else {
-                        start_scan(mut s, path, true, mut cmds)
+        .FolderWake => {
+            match gioextra.folder_take() {
+                .Some(outcome) => {
+                    if outcome.status == 2i32 {
+                        cmds.toast("“${outcome.path}” is not a valid folder", 3u32)
+                    } else if outcome.status == 1i32 {
+                        if outcome.purpose == 1i32 {
+                            // Preferences "Add Location": persist and insert the
+                            // row into the already-open native dialog.
+                            s.settings.add_ignored(outcome.path)
+                            save_settings(s)
+                            let _ = gioextra.prefs_add_ignore(outcome.path)
+                        } else {
+                            // Scan Folder: the checkbox state becomes the scan
+                            // config before start_scan reads it.
+                            s.settings.recursive_mounts = outcome.recursive
+                            save_settings(s)
+                            start_scan(mut s, outcome.path, true, mut cmds)
+                        }
                     }
                 }
-                .Cancelled => ()
-                .Failed { .. } => cmds.toast("Could not open folder", 3u32)
+                .None => ()
             }
         }
         .StartActivate { index } => {

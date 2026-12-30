@@ -619,6 +619,7 @@ test "trash_find_entry_matches_canonical_alias_spelling" {
         }).get()?
         assert entry.item_name == "f.txt"
     }
+}
 
 test "chart_label_contrast_picks_readable_ink" {
     // Dark indigo Blood palette tile -> near-white ink.
