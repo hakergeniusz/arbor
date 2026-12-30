@@ -96,6 +96,7 @@ pub fn leaf_name(path: str) -> str {
 pub fn path_starts_with(path: str, prefix: str) -> bool {
     if path == prefix { return true }
     let p = if prefix.ends_with("/") && prefix.len() > 1u64 { prefix[0u64..prefix.len() - 1u64] } else { prefix }
+    if p == "/" { return path.starts_with("/") }
     if !path.starts_with(p) { return false }
     if path.len() <= p.len() { return false }
     path.byte(p.len()) == 47u8
@@ -345,6 +346,27 @@ pub fn breadcrumb_paths(path: str) -> Vec<str> {
         out.push(acc.clone())
     }
     if out.is_empty() { out.push("/") }
+    out
+}
+
+/// Breadcrumb chain from the scan root down to `current` (inclusive):
+/// `[root, root/a, root/a/b]`. Empty when `current` is outside `root`.
+pub fn crumb_chain(root: str, current: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if current.is_empty() { return out }
+    let r = if root.ends_with("/") && root.len() > 1u64 { root[0u64..root.len() - 1u64].clone() } else { root.clone() }
+    if r.is_empty() || !path_starts_with(current, r) { return out }
+    out.push(r.clone())
+    if current == r { return out }
+    let base = if r == "/" { 1u64 } else { r.len() + 1u64 }
+    if current.len() <= base { return out }
+    let rest = current[base..current.len()].clone()
+    let acc = r.clone()
+    for comp in rest.split("/") {
+        if comp.is_empty() { continue }
+        if acc == "/" { acc = "/$comp" } else { acc = "$acc/$comp" }
+        out.push(acc.clone())
+    }
     out
 }
 

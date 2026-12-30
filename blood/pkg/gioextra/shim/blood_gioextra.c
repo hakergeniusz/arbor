@@ -19,6 +19,9 @@ typedef void GtkGesture;
 typedef void GListModel;
 typedef void GdkEventSequence;
 typedef void GtkEventController;
+typedef unsigned long GType;
+typedef void (*GDBusSignalCallback)(void *connection, const char *sender_name, const char *object_path,
+    const char *interface_name, const char *signal_name, void *parameters, void *user_data);
 
 typedef struct {
     int x;
@@ -71,7 +74,7 @@ extern unsigned int g_timeout_add(unsigned int interval, int (*function)(void *)
 extern GtkEventController *gtk_event_controller_motion_new(void);
 extern gboolean gtk_widget_has_css_class(GtkWidget *widget, const char *name);
 extern void gtk_widget_add_css_class(GtkWidget *widget, const char *name);
-extern char *gtk_widget_get_tooltip_text(GtkWidget *widget);
+extern const char *gtk_widget_get_tooltip_text(GtkWidget *widget);
 extern int gtk_widget_get_width(GtkWidget *widget);
 extern int gtk_widget_get_height(GtkWidget *widget);
 extern void gtk_widget_set_hexpand(GtkWidget *widget, gboolean expand);
@@ -94,6 +97,31 @@ extern GtkWidget *gtk_button_new_with_label(const char *label);
 extern unsigned long g_signal_connect_data(void *instance, const char *signal, void (*handler)(void),
     void *data, void (*destroy)(void *, void *), int flags);
 extern uint32_t blood_gobj_idle_wake(uint32_t slot, int64_t payload);
+extern unsigned long g_dbus_connection_signal_subscribe(void *connection, const char *sender,
+    const char *interface_name, const char *member, const char *object_path, const char *arg0,
+    int flags, GDBusSignalCallback callback, void *user_data, void (*destroy_data)(void *));
+extern int g_dbus_connection_emit_signal(void *connection, const char *destination_bus_name,
+    const char *object_path, const char *interface_name, const char *signal_name,
+    void *parameters, void *error);
+extern GType gtk_button_get_type(void);
+extern GType adw_toast_overlay_get_type(void);
+extern int g_type_check_instance_is_a(void *instance, GType iface_type);
+extern void gtk_window_set_title(GtkWidget *window, const char *title);
+extern void gtk_window_present(GtkWidget *window);
+extern uint64_t adw_toast_new(const char *title);
+extern void adw_toast_set_timeout(uint64_t toast, unsigned int timeout);
+extern void adw_toast_set_button_label(uint64_t toast, const char *label);
+extern void adw_toast_set_action_name(uint64_t toast, const char *action);
+extern void adw_toast_set_priority(uint64_t toast, int priority);
+extern void adw_toast_overlay_add_toast(uint64_t overlay, uint64_t toast);
+extern void *g_simple_action_new(const char *name, const void *parameter_type);
+extern void g_action_map_add_action(void *action_map, void *action);
+extern void *adw_alert_dialog_new(const char *heading, const char *body);
+extern void adw_alert_dialog_add_response(void *dialog, const char *id, const char *label);
+extern void adw_alert_dialog_set_response_appearance(void *dialog, const char *id, int appearance);
+extern void adw_alert_dialog_set_default_response(void *dialog, const char *id);
+extern void adw_alert_dialog_set_close_response(void *dialog, const char *id);
+extern void adw_dialog_present(void *dialog, void *parent);
 
 uint64_t blood_gioextra_settings_new(const char *schema_id) {
     return (uint64_t)(uintptr_t)g_settings_new(schema_id);
@@ -233,6 +261,59 @@ static int g_hover_ready = 0;
 static int32_t g_last_width = 0;
 static int32_t g_last_height = 0;
 
+// Single-instance D-Bus forwarding.
+static void *g_instance_conn = NULL;
+static int g_instance_listening = 0;
+static uint32_t g_instance_wake_tag = 0;
+static char g_instance_path[ARBOR_PATH_CAP];
+static int g_instance_ready = 0;
+
+// Whole-row primary-click gesture.
+static int g_row_clicks_installed = 0;
+static uint32_t g_row_click_wake_tag = 0;
+static char g_row_click_path[ARBOR_PATH_CAP];
+static int g_row_click_ready = 0;
+
+// Toast action ("Undo") and confirmation dialog state.
+static int g_toast_action_registered = 0;
+static int g_toast_action_pending = 0;
+static uint32_t g_toast_wake_tag = 0;
+static int g_confirm_pending = 0;
+static uint32_t g_confirm_wake_tag = 0;
+
+static GtkWidget *find_main_window(void) {
+    if (g_main_window) return g_main_window;
+    GListModel *model = gtk_window_get_toplevels();
+    if (!model) return NULL;
+    GtkWidget *window = (GtkWidget *)g_list_model_get_item(model, 0);
+    if (window) g_main_window = window;
+    return window;
+}
+
+static GtkWidget *find_toast_overlay(GtkWidget *root) {
+    if (!root) return NULL;
+    if (g_type_check_instance_is_a((void *)root, adw_toast_overlay_get_type())) return root;
+    GtkWidget *child = gtk_widget_get_first_child(root);
+    while (child) {
+        GtkWidget *hit = find_toast_overlay(child);
+        if (hit) return hit;
+        child = gtk_widget_get_next_sibling(child);
+    }
+    return NULL;
+}
+
+static void copy_cstr(char *dst, size_t cap, const char *src) {
+    if (!dst || cap == 0) return;
+    size_t used = 0;
+    if (src) {
+        while (used + 1 < cap && src[used] != '\0') {
+            dst[used] = src[used];
+            used++;
+        }
+    }
+    dst[used] = '\0';
+}
+
 static void record_window_size(GtkWidget *win) {
     if (!win) return;
     int w = gtk_widget_get_width(win);
@@ -343,15 +424,13 @@ static void on_secondary_press(GtkGesture *gesture, int n_press, double x, doubl
         hit = gtk_widget_get_parent(hit);
     }
     if (!row) return;
-    char *tip = gtk_widget_get_tooltip_text(row);
+    const char *tip = gtk_widget_get_tooltip_text(row);
     if (!tip || tip[0] == '\0') {
-        if (tip) g_free(tip);
         return;
     }
     size_t used = 0;
     for (size_t i = 0; used + 1 < ARBOR_PATH_CAP && tip[i] != '\0'; i++) g_row_path[used++] = tip[i];
     g_row_path[used] = '\0';
-    g_free(tip);
     (void)gtk_gesture_set_state(gesture, 1); // GTK_EVENT_SEQUENCE_CLAIMED
     show_row_menu(window, x, y);
 }
@@ -515,3 +594,206 @@ int64_t blood_gioextra_take_row_action(uint8_t *out, size_t cap) {
 
 int32_t blood_gioextra_window_last_width(void) { return g_last_width; }
 int32_t blood_gioextra_window_last_height(void) { return g_last_height; }
+
+// ---- Single-instance forwarding ----
+
+static void on_instance_open_signal(void *connection, const char *sender_name,
+    const char *object_path, const char *interface_name, const char *signal_name,
+    void *parameters, void *user_data) {
+    (void)connection; (void)sender_name; (void)object_path;
+    (void)interface_name; (void)signal_name; (void)user_data;
+    const char *text = "";
+    if (parameters) {
+        g_variant_get((GVariant *)parameters, "(&s)", &text);
+    }
+    copy_cstr(g_instance_path, sizeof(g_instance_path), text);
+    g_instance_ready = 1;
+    if (g_instance_wake_tag != 0) (void)blood_gobj_idle_wake(g_instance_wake_tag, 0);
+}
+
+int32_t blood_gioextra_instance_claim(const char *name, const char *iface,
+    const char *path, uint32_t wake_tag, const char *open_path) {
+    if (!name || !iface || !path) return -1;
+    if (!g_instance_conn) g_instance_conn = (void *)g_bus_get_sync(2, NULL, NULL);
+    GDBusConnection *conn = (GDBusConnection *)g_instance_conn;
+    if (!conn) return -1;
+    GVariant *res = g_dbus_connection_call_sync(conn, "org.freedesktop.DBus",
+        "/org/freedesktop/DBus", "org.freedesktop.DBus", "RequestName",
+        g_variant_new("(su)", name, 4u), NULL, 0, 1000, NULL, NULL);
+    uint32_t reply = 0u;
+    if (!res) return -1;
+    g_variant_get(res, "(u)", &reply);
+    g_variant_unref(res);
+    if (reply == 1u) {
+        g_instance_wake_tag = wake_tag;
+        if (!g_instance_listening) {
+            g_dbus_connection_signal_subscribe(conn, NULL, iface, "Open", path,
+                NULL, 0, on_instance_open_signal, NULL, NULL);
+            g_instance_listening = 1;
+        }
+        return 1;
+    }
+    if (reply != 3u && reply != 2u && reply != 4u) return -1;
+    if (!open_path) open_path = "";
+    int ok = g_dbus_connection_emit_signal(conn, NULL, path, iface, "Open",
+        g_variant_new("(s)", open_path), NULL);
+    return ok ? 0 : -1;
+}
+
+int64_t blood_gioextra_take_instance_text(uint8_t *out, size_t cap) {
+    if (!g_instance_ready || !out || cap == 0) return -1;
+    size_t n = strlen(g_instance_path);
+    if (n > cap) {
+        g_instance_ready = 0;
+        g_instance_path[0] = '\0';
+        return -1;
+    }
+    memcpy(out, g_instance_path, n);
+    g_instance_ready = 0;
+    g_instance_path[0] = '\0';
+    return (int64_t)n;
+}
+
+// ---- Toast with action button ----
+
+static void on_toast_undo_activate(void *action, void *parameter, void *user_data) {
+    (void)action; (void)parameter; (void)user_data;
+    g_toast_action_pending = 1;
+    if (g_toast_wake_tag != 0) (void)blood_gobj_idle_wake(g_toast_wake_tag, 0);
+}
+
+int32_t blood_gioextra_show_undo_toast(const char *title, uint32_t timeout_sec,
+    const char *button_label, uint32_t wake_tag) {
+    GtkWidget *win = find_main_window();
+    if (!win || !title || !button_label) return 0;
+    if (!g_toast_action_registered) {
+        void *action = g_simple_action_new("undo-trash", NULL);
+        if (!action) return 0;
+        g_signal_connect_data(action, "activate", (void (*)(void))on_toast_undo_activate, NULL, NULL, 0);
+        g_action_map_add_action((void *)win, action);
+        g_toast_action_registered = 1;
+    }
+    g_toast_wake_tag = wake_tag;
+    GtkWidget *overlay = find_toast_overlay(win);
+    if (!overlay) return 0;
+    uint64_t toast = adw_toast_new(title);
+    if (!toast) return 0;
+    adw_toast_set_timeout(toast, timeout_sec);
+    adw_toast_set_priority(toast, 1);
+    adw_toast_set_button_label(toast, button_label);
+    adw_toast_set_action_name(toast, "win.undo-trash");
+    adw_toast_overlay_add_toast((uint64_t)(uintptr_t)overlay, toast);
+    return 1;
+}
+
+int32_t blood_gioextra_take_toast_action(void) {
+    int32_t ready = g_toast_action_pending;
+    g_toast_action_pending = 0;
+    return ready;
+}
+
+// ---- Confirmation dialog (default action is Cancel) ----
+
+static void on_confirm_response(void *dialog, const char *response, void *user_data) {
+    (void)dialog; (void)user_data;
+    if (response && strcmp(response, "confirm") == 0) {
+        g_confirm_pending = 1;
+        if (g_confirm_wake_tag != 0) (void)blood_gobj_idle_wake(g_confirm_wake_tag, 0);
+    }
+}
+
+int32_t blood_gioextra_confirm_dialog(const char *heading, const char *body,
+    const char *cancel_label, const char *confirm_label, uint32_t wake_tag) {
+    GtkWidget *win = find_main_window();
+    if (!win || !heading) return 0;
+    g_confirm_wake_tag = wake_tag;
+    g_confirm_pending = 0;
+    void *dlg = adw_alert_dialog_new(heading, body ? body : "");
+    if (!dlg) return 0;
+    adw_alert_dialog_add_response(dlg, "cancel", cancel_label && cancel_label[0] ? cancel_label : "Cancel");
+    adw_alert_dialog_add_response(dlg, "confirm", confirm_label && confirm_label[0] ? confirm_label : "Move to Trash");
+    adw_alert_dialog_set_response_appearance(dlg, "confirm", 2);
+    adw_alert_dialog_set_default_response(dlg, "cancel");
+    adw_alert_dialog_set_close_response(dlg, "cancel");
+    g_signal_connect_data(dlg, "response", (void (*)(void))on_confirm_response, NULL, NULL, 0);
+    adw_dialog_present(dlg, (void *)win);
+    return 1;
+}
+
+int32_t blood_gioextra_take_confirm(void) {
+    int32_t ready = g_confirm_pending;
+    g_confirm_pending = 0;
+    return ready;
+}
+
+// ---- Whole-row click gesture ----
+
+static void on_row_primary_press(GtkGesture *gesture, int n_press, double x, double y, void *user_data) {
+    (void)n_press;
+    GtkWidget *window = (GtkWidget *)user_data;
+    if (!window) return;
+    GtkWidget *cur = gtk_widget_pick(window, x, y, 0);
+    GtkWidget *row = NULL;
+    while (cur) {
+        if (g_type_check_instance_is_a((void *)cur, gtk_button_get_type())) return;
+        if (gtk_widget_has_css_class(cur, "arbor-start-row")
+            || gtk_widget_has_css_class(cur, "arbor-row")) {
+            row = cur;
+            break;
+        }
+        cur = gtk_widget_get_parent(cur);
+    }
+    if (!row) return;
+    const char *tip = gtk_widget_get_tooltip_text(row);
+    if (!tip || tip[0] == '\0') {
+        return;
+    }
+    copy_cstr(g_row_click_path, sizeof(g_row_click_path), tip);
+    g_row_click_ready = 1;
+    (void)gtk_gesture_set_state(gesture, 1);
+    if (g_row_click_wake_tag != 0) (void)blood_gobj_idle_wake(g_row_click_wake_tag, 0);
+}
+
+int32_t blood_gioextra_install_row_clicks(uint32_t wake_tag) {
+    g_row_click_wake_tag = wake_tag;
+    if (g_row_clicks_installed) return 1;
+    GtkWidget *window = find_main_window();
+    if (!window) return 0;
+    GtkGesture *gesture = gtk_gesture_click_new();
+    if (gesture) {
+        gtk_gesture_single_set_button(gesture, 1);
+        gtk_event_controller_set_propagation_phase((GtkEventController *)gesture, 1);
+        g_signal_connect_data(gesture, "pressed", (void (*)(void))on_row_primary_press, window, NULL, 0);
+        gtk_widget_add_controller(window, (GtkEventController *)gesture);
+    }
+    g_row_clicks_installed = 1;
+    return 1;
+}
+
+int64_t blood_gioextra_take_row_click(uint8_t *out, size_t cap) {
+    if (!g_row_click_ready || !out || cap == 0) return -1;
+    size_t n = strlen(g_row_click_path);
+    if (n > cap) {
+        g_row_click_ready = 0;
+        g_row_click_path[0] = '\0';
+        return -1;
+    }
+    memcpy(out, g_row_click_path, n);
+    g_row_click_ready = 0;
+    g_row_click_path[0] = '\0';
+    return (int64_t)n;
+}
+
+int32_t blood_gioextra_set_window_title(const char *title) {
+    GtkWidget *win = find_main_window();
+    if (!win || !title) return 0;
+    gtk_window_set_title(win, title);
+    return 1;
+}
+
+int32_t blood_gioextra_present_window(void) {
+    GtkWidget *win = find_main_window();
+    if (!win) return 0;
+    gtk_window_present(win);
+    return 1;
+}
