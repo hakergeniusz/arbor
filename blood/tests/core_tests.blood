@@ -619,4 +619,72 @@ test "trash_find_entry_matches_canonical_alias_spelling" {
         }).get()?
         assert entry.item_name == "f.txt"
     }
+
+test "chart_label_contrast_picks_readable_ink" {
+    // Dark indigo Blood palette tile -> near-white ink.
+    let (wr, wg, wb) = contrast_ink(0.23f64, 0.18f64, 0.62f64)
+    assert wr > 0.9f64
+    assert wg > 0.9f64
+    assert wb > 0.9f64
+    // Light warm tile -> dark ink.
+    let (dr, dg, db) = contrast_ink(0.96f64, 0.84f64, 0.35f64)
+    assert dr < 0.3f64
+    assert dg < 0.3f64
+    assert db < 0.3f64
+    // The chosen ink is at least as contrasting as the alternative.
+    let bg = luminance(0.4f64, 0.2f64, 0.7f64)
+    let (r, g, b) = contrast_ink(0.4f64, 0.2f64, 0.7f64)
+    let chosen = contrast_ratio(luminance(r, g, b), bg)
+    let best = std.f64.max(contrast_ratio(1.0f64, bg), contrast_ratio(luminance(0.12f64, 0.12f64, 0.12f64), bg))
+    assert chosen + 0.001f64 >= best
+}
+
+test "chart_label_candidate_gate" {
+    assert treemap_label_candidate(120.0f64, 40.0f64)
+    assert treemap_label_candidate(40.0f64, 18.0f64)
+    assert !treemap_label_candidate(30.0f64, 40.0f64)
+    assert !treemap_label_candidate(120.0f64, 14.0f64)
+}
+
+test "chart_text_pack_layout_and_offsets" {
+    let labels: Vec<ChartLabel> = []
+    labels.push(ChartLabel {
+        name: "ab", x: 10.0f64, y: 20.0f64, w: 100.0f64, h: 30.0f64,
+        font: 12.0f32, r: 0.1f64, g: 0.2f64, b: 0.3f64,
+        kind: LABEL_KIND_ITEM, flags: LABEL_FLAG_ELLIPSIZE,
+    })
+    labels.push(ChartLabel {
+        name: "center", x: 1.0f64, y: 2.0f64, w: 60.0f64, h: 60.0f64,
+        font: 14.0f32, r: 0.2f64, g: 0.2f64, b: 0.2f64,
+        kind: LABEL_KIND_CENTER, flags: 0u32,
+    })
+    let packed = pack_chart_text(labels.view_of())
+    // header 16 + 2 records * 48 + text bytes ("ab" 2 + "center" 6).
+    assert packed.len() == 120u64
+    // Magic 0x41524254 serializes as the ASCII bytes T B R A (LE).
+    assert packed[0u64] == 0x54u8
+    assert packed[1u64] == 0x42u8
+    assert packed[2u64] == 0x52u8
+    assert packed[3u64] == 0x41u8
+    // Version 1 and count 2 (LE u32).
+    assert packed[4u64] == 1u8
+    assert packed[8u64] == 2u8
+    // Record 0 text offset = blob start 112 (16 + 96), length 2.
+    assert packed[52u64] == 112u8
+    assert packed[56u64] == 2u8
+    // Record 1 text offset 114, length 6.
+    assert packed[100u64] == 114u8
+    assert packed[104u64] == 6u8
+    // Blob bytes: "ab" then "center".
+    assert packed[112u64] == 97u8
+    assert packed[113u64] == 98u8
+    assert packed[114u64] == 99u8
+    assert packed[119u64] == 114u8
+}
+
+test "chart_text_pack_empty" {
+    let labels: Vec<ChartLabel> = []
+    let packed = pack_chart_text(labels.view_of())
+    assert packed.len() == 16u64
+    assert packed[8u64] == 0u8
 }

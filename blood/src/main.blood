@@ -93,6 +93,8 @@ pub struct State {
     pub chart_mode: u8 = 0u8
     pub canvas_cmds: Vec<gtk.CanvasCmd> = []
     pub canvas_rev: u64 = 0u64
+    /// Packed chart text labels for the gioextra Cairo overlay (charttext.blood).
+    pub chart_text: Vec<u8> = []
     pub undo_original: str = ""
     pub undo_dirs: Vec<str> = []
     // Canonical (realpath) spelling of the trashed item, used as a second
@@ -471,7 +473,7 @@ priv fn draw_rings_node(s: State, mut d: gtk.CanvasDraw, node: u64, names: [str]
     }
 }
 
-priv fn draw_treemap_node(s: State, mut d: gtk.CanvasDraw, node: u64, names: [str], x: f64, y: f64, w: f64, h: f64, depth: u64) {
+priv fn draw_treemap_node(s: State, mut d: gtk.CanvasDraw, node: u64, names: [str], x: f64, y: f64, w: f64, h: f64, depth: u64, mut labels: Vec<ChartLabel>) {
     if node >= s.tree.nodes.len() || depth > 3u64 || w < 3.0 || h < 3.0 { return }
     let kids = sort_children(s, s.tree.nodes[node].children.clone())
     if kids.is_empty() { return }
@@ -498,10 +500,29 @@ priv fn draw_treemap_node(s: State, mut d: gtk.CanvasDraw, node: u64, names: [st
             if s.tree.nodes[ci].path == s.selected_path {
                 d.stroke_round_rect(r.x.to_f32(), r.y.to_f32(), r.w.to_f32(), r.h.to_f32(), 2.0f32, 2.5f32, gtk.Rgba.rgb_u8(255u8, 255u8, 255u8))
             }
-            if depth < 3u64 && s.tree.nodes[ci].is_dir && r.w > 14.0 && r.h > 14.0 {
-                if !s.tree.nodes[ci].children.is_empty() {
-                    draw_treemap_node(s, mut d, ci, names, r.x + 2.0, r.y + 2.0, r.w - 4.0, r.h - 4.0, depth + 1u64)
-                }
+            // A folder we recurse into gets its interior covered by its
+            // children, so its own name is omitted (the reference draws labels
+            // interleaved and child fills paint over the parent label).
+            let can_dive = depth < 3u64 && s.tree.nodes[ci].is_dir && r.w > 14.0 && r.h > 14.0
+                && !s.tree.nodes[ci].children.is_empty()
+            if treemap_label_candidate(r.w, r.h) && !can_dive {
+                let (tr, tg, tb) = contrast_ink(cr, cg, cb)
+                labels.push(ChartLabel {
+                    name: s.tree.nodes[ci].name.clone(),
+                    x: r.x,
+                    y: r.y,
+                    w: r.w,
+                    h: r.h,
+                    font: 12.0f32,
+                    r: tr,
+                    g: tg,
+                    b: tb,
+                    kind: LABEL_KIND_ITEM,
+                    flags: LABEL_FLAG_ELLIPSIZE,
+                })
+            }
+            if can_dive {
+                draw_treemap_node(s, mut d, ci, names, r.x + 2.0, r.y + 2.0, r.w - 4.0, r.h - 4.0, depth + 1u64, mut labels)
             }
         }
         i += 1u64
@@ -642,6 +663,7 @@ priv fn handle_chart_click(mut s: State) needs { fsx.Sys, gioextra.Sys } {
 priv fn build_canvas(mut s: State) {
     let d = gtk.CanvasDraw.new(128u64)
     d.fill_bg(gtk.Rgba.rgb_u8(246u8, 246u8, 246u8))
+    let labels: Vec<ChartLabel> = []
     let idx = Tree.find(s.tree, s.current) ?? 0u64
     let names = root_palette_names(s)
     if s.chart_mode == 0u8 {
@@ -652,16 +674,58 @@ priv fn build_canvas(mut s: State) {
         let outer = 172.0f64
         let ring_w = outer / 5.0f64
         let center_r = outer - 4.0f64 * ring_w
+        let center_d = center_r - 2.0f64
         draw_rings_node(s, mut d, idx, names.view_of(), cx, cy, center_r.to_f32(), ring_w.to_f32(), 0u64, 0.0f64, 360.0f64)
-        d.fill_circle(cx, cy, (center_r - 2.0f64).to_f32(), gtk.Rgba.rgb_u8(255u8, 255u8, 255u8))
-        d.arc(cx, cy, (center_r - 2.0f64).to_f32(), 0.0f32, 6.283185f32, 1.5f32, gtk.Rgba.rgb_u8(210u8, 210u8, 210u8))
+        d.fill_circle(cx, cy, center_d.to_f32(), gtk.Rgba.rgb_u8(255u8, 255u8, 255u8))
+        d.arc(cx, cy, center_d.to_f32(), 0.0f32, 6.283185f32, 1.5f32, gtk.Rgba.rgb_u8(210u8, 210u8, 210u8))
+        // Center total (docs/04 §7): the current location's size in dark
+        // ink on the white center circle. The fixed 360 px canvas makes the
+        // circle smaller than the reference's responsive one, so the C side
+        // shrinks the font to fit.
+        let total = if idx < s.tree.nodes.len() { size(s.tree.nodes[idx].size) } else { "" }
+        labels.push(ChartLabel {
+            name: total,
+            x: 180.0f64 - center_d,
+            y: 180.0f64 - center_d,
+            w: center_d * 2.0f64,
+            h: center_d * 2.0f64,
+            font: 14.0f32,
+            r: 0.2f64,
+            g: 0.2f64,
+            b: 0.2f64,
+            kind: LABEL_KIND_CENTER,
+            flags: 0u32,
+        })
     } else {
         // Treemap follows the selection: the selected folder's subtree, or
         // the current folder when a file or nothing is selected.
         let src = Tree.find(s.tree, s.selected_path) ?? idx
         let src_node = if src < s.tree.nodes.len() && s.tree.nodes[src].is_dir { src } else { idx }
-        draw_treemap_node(s, mut d, src_node, names.view_of(), 4.0, 4.0, 352.0, 352.0, 0u64)
+        let empty_dir = src_node < s.tree.nodes.len() && s.tree.nodes[src_node].children.is_empty()
+        if empty_dir {
+            // Degenerate state (docs/04 §9): one flat gray tile with the
+            // folder name centered.
+            d.fill_round_rect(6.0f32, 6.0f32, 348.0f32, 348.0f32, 0.0f32,
+                gtk.Rgba { r: DEGENERATE_R.to_f32(), g: DEGENERATE_G.to_f32(), b: DEGENERATE_B.to_f32(), a: 1.0f32 })
+            let dir_name = s.tree.nodes[src_node].name.clone()
+            labels.push(ChartLabel {
+                name: dir_name,
+                x: 6.0f64,
+                y: 6.0f64,
+                w: 348.0f64,
+                h: 348.0f64,
+                font: 13.0f32,
+                r: 0.15f64,
+                g: 0.15f64,
+                b: 0.15f64,
+                kind: LABEL_KIND_ITEM,
+                flags: LABEL_FLAG_ELLIPSIZE,
+            })
+        } else {
+            draw_treemap_node(s, mut d, src_node, names.view_of(), 4.0, 4.0, 352.0, 352.0, 0u64, mut labels)
+        }
     }
+    s.chart_text = pack_chart_text(labels.view_of())
     s.canvas_cmds = d.cmds
     s.canvas_rev += 1u64
 }
@@ -1802,6 +1866,10 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: adw.app.Cmds<Msg>)
         .Quit => cmds.quit()
         .Noop => ()
     }
+    // Publish the chart text overlay (ring total / treemap names) to the
+    // worktree-local Cairo shim. The buffer is a packed value copy; the C
+    // side copies it again, so this only needs to happen once per update.
+    let _ = gioextra.set_chart_text(s.chart_text.view_of())
     sync_title(mut s)
 }
 

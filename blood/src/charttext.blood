@@ -1,0 +1,119 @@
+/// Chart text planning and wire encoding for the canvas text overlay.
+///
+/// blood-gtk v0.4.0's `gtk.CanvasCmd` buffer has no text primitive, so the
+/// chart code keeps label planning here (pure, unit-tested) and packs the
+/// labels into a versioned little-endian byte buffer. The worktree-local
+/// `gioextra` C shim decodes that buffer and draws the text with Cairo on top
+/// of the replayed vector command buffer.
+///
+/// Coordinates are the chart's fixed 360x360 design space, identical to the
+/// `gtk.CanvasCmd` coordinates produced in `main.blood`.
+namespace arbor
+
+/// Wire magic: bytes of "ARBT" interpreted as a little-endian u32.
+pub const CHART_TEXT_MAGIC: u32 = 1095909972u32
+pub const CHART_TEXT_VERSION: u32 = 1u32
+/// magic u32 + version u32 + count u32 + reserved u32.
+pub const CHART_TEXT_HEADER: u64 = 16u64
+/// 9 floats (x,y,w,h,font,r,g,b,a) + 3 u32 (text_off,text_len,style).
+pub const CHART_TEXT_RECORD: u64 = 48u64
+
+pub const LABEL_KIND_CENTER: u32 = 0u32
+pub const LABEL_KIND_ITEM: u32 = 1u32
+/// Item labels may be ellipsized down to their tile width.
+pub const LABEL_FLAG_ELLIPSIZE: u32 = 256u32
+
+/// One text label positioned in chart design coordinates.
+pub struct ChartLabel {
+    pub name: str = ""
+    pub x: f64 = 0.0f64
+    pub y: f64 = 0.0f64
+    pub w: f64 = 0.0f64
+    pub h: f64 = 0.0f64
+    pub font: f32 = 12.0f32
+    pub r: f64 = 0.0f64
+    pub g: f64 = 0.0f64
+    pub b: f64 = 0.0f64
+    pub kind: u32 = LABEL_KIND_ITEM
+    pub flags: u32 = 0u32
+}
+
+/// Candidate gate for treemap labels in the 360x360 design space. The
+/// reference draws item text only for rectangles larger than roughly
+/// 60x24 px; the Blood chart is a fixed 360 px canvas, so the gate is scaled
+/// down. The C side still performs exact Cairo extents fitting.
+pub fn treemap_label_candidate(w: f64, h: f64) -> bool {
+    w >= 40.0f64 && h >= 18.0f64
+}
+
+fn srgb_linear(c: f64) -> f64 {
+    if c <= 0.03928f64 {
+        c / 12.92f64
+    } else {
+        std.f64.pow((c + 0.055f64) / 1.055f64, 2.4f64)
+    }
+}
+
+/// WCAG relative luminance for sRGB channels in 0..=1.
+pub fn luminance(r: f64, g: f64, b: f64) -> f64 {
+    0.2126f64 * srgb_linear(r) + 0.7152f64 * srgb_linear(g) + 0.0722f64 * srgb_linear(b)
+}
+
+pub fn contrast_ratio(a: f64, b: f64) -> f64 {
+    let hi = std.f64.max(a, b)
+    let lo = std.f64.min(a, b)
+    (hi + 0.05f64) / (lo + 0.05f64)
+}
+
+/// Pick the ink color (sRGB 0..=1) with the stronger contrast against a tile
+/// fill. The reference always uses dark ink because its palette is bright;
+/// the Blood golden-angle palette reaches dark lightness values, so white ink
+/// is chosen there to keep labels readable.
+pub fn contrast_ink(r: f64, g: f64, b: f64) -> (f64, f64, f64) {
+    let bg = luminance(r, g, b)
+    let dark = luminance(0.12f64, 0.12f64, 0.12f64)
+    if contrast_ratio(1.0f64, bg) >= contrast_ratio(dark, bg) {
+        (1.0f64, 1.0f64, 1.0f64)
+    } else {
+        (0.12f64, 0.12f64, 0.12f64)
+    }
+}
+
+/// Encode labels into the versioned binary buffer consumed by the C shim.
+/// Layout: header (16 bytes), `count` fixed records (48 bytes each), then the
+/// concatenated UTF-8 text bytes. Record text offsets are absolute from the
+/// start of the buffer.
+pub fn pack_chart_text(labels: [ChartLabel]) -> Vec<u8> {
+    let count = labels.len()
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(CHART_TEXT_MAGIC)
+    out.push_u32_le(CHART_TEXT_VERSION)
+    out.push_u32_le(count.to_u32())
+    out.push_u32_le(0u32)
+    let blob_start = CHART_TEXT_HEADER + CHART_TEXT_RECORD * count
+    let cursor = blob_start
+    let i: u64 = 0u64
+    while i < count {
+        let text_len = labels[i].name.len()
+        out.push_u32_le(labels[i].x.to_f32().to_bits())
+        out.push_u32_le(labels[i].y.to_f32().to_bits())
+        out.push_u32_le(labels[i].w.to_f32().to_bits())
+        out.push_u32_le(labels[i].h.to_f32().to_bits())
+        out.push_u32_le(labels[i].font.to_bits())
+        out.push_u32_le(labels[i].r.to_f32().to_bits())
+        out.push_u32_le(labels[i].g.to_f32().to_bits())
+        out.push_u32_le(labels[i].b.to_f32().to_bits())
+        out.push_u32_le(1.0f32.to_bits())
+        out.push_u32_le(cursor.to_u32())
+        out.push_u32_le(text_len.to_u32())
+        out.push_u32_le(labels[i].kind | labels[i].flags)
+        cursor += text_len
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < count {
+        out.push_str(labels[j].name)
+        j += 1u64
+    }
+    out.into_vec()
+}
