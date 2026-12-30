@@ -1,0 +1,42 @@
+/// Filesystem-change monitoring and safe-refresh policy.
+///
+/// The native side (gioextra `watch_directory`) owns a single, non-recursive
+/// GFileMonitor on the scanned root and coalesces event bursts with a short
+/// trailing timer; it wakes the UI through one wake tag. A root-only watch
+/// catches top-level additions, removals and renames (the common Trash case);
+/// deep changes are picked up by the manual Refresh action and by the
+/// post-Trash/Undo rescans. Locations GIO cannot monitor (some foreign
+/// mounts) simply never wake; those same paths still refresh manually.
+///
+/// Everything testable about whether a wake should trigger a rescan, and where
+/// the view should land after a refresh, lives here as pure functions; the UI
+/// additionally throttles auto-refreshes so a busy tree cannot storm scans.
+namespace arbor
+
+/// Only an open result view with a real scanned root may auto-refresh, and
+/// never while a scan/refresh is already streaming (the running scan already
+/// observes current disk state and a second writer would race the boxes).
+pub fn monitor_allows_refresh(view: u8, root: str, scan_active: bool) -> bool {
+    view == 1u8 && !root.is_empty() && !scan_active
+}
+
+/// After a merged refresh, return `path` when it still exists in the tree;
+/// otherwise walk up to the nearest surviving ancestor. The scan root always
+/// exists in a completed tree and is the final fallback. This mirrors the
+/// reference app's "nearest surviving ancestor" navigation reconcile.
+pub fn surviving_path(t: Tree, path: str, root: str) -> str {
+    if !path.is_empty() && Tree.find(t, path).is_some() {
+        return path.clone()
+    }
+    let cur = if path.is_empty() { root.clone() } else { parent_path(path) }
+    let steps: u64 = 0u64
+    while !cur.is_empty() && steps < 4096u64 {
+        steps += 1u64
+        if Tree.find(t, cur).is_some() { return cur }
+        if cur == root { break }
+        let next = parent_path(cur)
+        if next == cur { break }
+        cur = next
+    }
+    root.clone()
+}

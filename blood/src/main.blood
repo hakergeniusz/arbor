@@ -17,6 +17,7 @@ priv const WAKE_INSTANCE: u32 = 5u32
 priv const WAKE_UNDO_TOAST: u32 = 6u32
 priv const WAKE_ROW_CLICK: u32 = 7u32
 priv const WAKE_TRASH_CONFIRM: u32 = 8u32
+priv const WAKE_MONITOR: u32 = 9u32
 
 const MENU_ITEMS: [adw.app.MenuItem; 6] = [
     adw.app.MenuItem { label: "Scan Folder…", action: "scan_folder", accel: "<Control>o" },
@@ -94,6 +95,14 @@ pub struct State {
     pub canvas_rev: u64 = 0u64
     pub undo_original: str = ""
     pub undo_dirs: Vec<str> = []
+    // Canonical (realpath) spelling of the trashed item, used as a second
+    // match key because GIO may record either the as-selected or resolved path.
+    pub undo_canonical: str = ""
+    // When non-empty, the running root rescan should restore this viewed
+    // folder at settle (reconciled to the nearest surviving ancestor).
+    pub refresh_restore: str = ""
+    // Last time (unix seconds) a file-monitor wake triggered a rescan.
+    pub last_auto_refresh: i64 = 0i64
     pub status: str = ""
     pub show_chart: bool = true
     pub cache_scans: bool = true
@@ -130,6 +139,7 @@ pub enum Msg {
     ToastUndoWake
     RowClickWake
     TrashConfirmWake
+    MonitorWake
     NavigateUp
     SelectRow { path: str }
     SortBy { key: u8 }
@@ -780,6 +790,21 @@ priv fn start_scan(mut s: State, path: str, use_cache: bool, mut cmds: adw.app.C
         }
         poll_scan(mut s, mut cmds)
     }
+    // Best-effort live-refresh watch on the scanned root. Re-installing on
+    // every scan also cancels the previous watch's pending debounce, so the
+    // change this scan itself just made (trash/undo) does not queue a second
+    // rescan. Locations GIO cannot monitor keep working via manual Refresh.
+    let _ = gioextra.watch_directory(path, WAKE_MONITOR)
+}
+
+/// Full re-scan of the scanned root that keeps the folder the user is viewing.
+/// The viewed path is reconciled against the fresh tree at settle, landing on
+/// the nearest surviving ancestor if it was removed externally.
+priv fn request_refresh(mut s: State, mut cmds: adw.app.Cmds<Msg>)
+    needs { fsx.Sys, fsx.Wake, gioextra.Sys, std.sys.Env, std.sys.Fs } {
+    if s.root.is_empty() { return }
+    s.refresh_restore = s.current.clone()
+    start_scan(mut s, s.root.clone(), false, mut cmds)
 }
 
 priv fn poll_scan(mut s: State, mut cmds: adw.app.Cmds<Msg>)
@@ -867,7 +892,16 @@ priv fn poll_scan(mut s: State, mut cmds: adw.app.Cmds<Msg>)
         }
         save_settings(s)
         rebuild_start_paths(mut s)
-        if s.current == s.root {
+        if !s.refresh_restore.is_empty() {
+            // A refresh was preserving the viewed folder: re-resolve it in the
+            // fresh tree and walk up to the nearest surviving ancestor if an
+            // external change deleted it (reference ensure_current_folder).
+            let wanted = s.refresh_restore.clone()
+            s.refresh_restore = ""
+            s.current = surviving_path(s.tree, wanted, s.root)
+            s.selected_path = ""
+            select_largest(mut s)
+        } else if s.current == s.root {
             select_largest(mut s)
         }
         build_rows(mut s)
@@ -1039,12 +1073,13 @@ priv fn perform_trash(mut s: State, mut cmds: adw.app.Cmds<Msg>)
     let record = undo_record(path)
     if trash(path) {
         s.undo_original = path.clone()
+        s.undo_canonical = record.original.clone()
         s.undo_dirs = record.search_dirs.clone()
         s.selected_path = ""
         if !gioextra.show_undo_toast("Moved to Trash", 5u32, "Undo", WAKE_UNDO_TOAST) {
             cmds.toast("Moved to Trash", 3u32)
         }
-        if !s.root.is_empty() { start_scan(mut s, s.root.clone(), false, mut cmds) }
+        request_refresh(mut s, mut cmds)
     } else {
         cmds.toast("Failed to move ${kind} to Trash", 3u32)
     }
@@ -1054,14 +1089,19 @@ priv fn undo_trash(mut s: State, mut cmds: adw.app.Cmds<Msg>)
     needs { fsx.Sys, fsx.Wake, gioextra.Sys, std.sys.Env, std.sys.Fs } {
     if s.undo_original.is_empty() { return }
     let original = s.undo_original.clone()
-    let record = TrashRecord { original: original.clone(), search_dirs: s.undo_dirs.clone() }
+    let record = TrashRecord {
+        original: original.clone(),
+        search_dirs: s.undo_dirs.clone(),
+        original_alias: s.undo_canonical.clone(),
+    }
     match find_entry(record) {
         .Some(entry) => match restore(entry, original) {
             .Ok(_) => {
                 s.undo_original = ""
+                s.undo_canonical = ""
                 s.undo_dirs.clear()
                 cmds.toast("Restored from Trash", 3u32)
-                if !s.root.is_empty() { start_scan(mut s, s.root.clone(), false, mut cmds) }
+                request_refresh(mut s, mut cmds)
             }
             .Err(reason) => cmds.toast("Failed to restore from Trash: ${reason}", 3u32)
         }
@@ -1120,6 +1160,7 @@ pub fn draw(s: State, mut v: adw.app.View<Msg>) {
     v.on_wake(WAKE_UNDO_TOAST, { _ => .ToastUndoWake })
     v.on_wake(WAKE_ROW_CLICK, { _ => .RowClickWake })
     v.on_wake(WAKE_TRASH_CONFIRM, { _ => .TrashConfirmWake })
+    v.on_wake(WAKE_MONITOR, { _ => .MonitorWake })
     v.on_file_result("scan", { r => .FileDone { tag: "scan", res: r.clone() } })
     v.on_file_result("ignore", { r => .FileDone { tag: "ignore", res: r.clone() } })
     v.shortcut("scan", "<Control>o", .Menu { action: "scan_folder" })
@@ -1579,6 +1620,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: adw.app.Cmds<Msg>)
             if s.view == 1u8 {
                 if s.current == s.root || s.root.is_empty() {
                     cancel_running_scan(mut s)
+                    gioextra.watch_cancel()
                     s.view = 0u8
                     s.rows.clear()
                     s.selected_path = ""
@@ -1594,10 +1636,11 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: adw.app.Cmds<Msg>)
         }
         .CloseSubPage => s.view = 0u8
         .OpenPrefs => s.view = 2u8
-        .Rescan => {
-            if !s.root.is_empty() { start_scan(mut s, s.root.clone(), false, mut cmds) }
+        .Rescan => request_refresh(mut s, mut cmds),
+        .Home => {
+            gioextra.watch_cancel()
+            s.view = 0u8
         }
-        .Home => s.view = 0u8
         .OpenSelected => open_selected(mut s, mut cmds)
         .CopySelected => copy_selected(mut s, mut cmds)
         .AskTrash => ask_trash(mut s)
@@ -1725,6 +1768,18 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: adw.app.Cmds<Msg>)
             }
         }
         .ScanWake => poll_scan(mut s, mut cmds)
+        .MonitorWake => {
+            // The C side already debounced the event burst. Re-check the pure
+            // policy because view/scan state can change while the wake is
+            // queued, and throttle to avoid rescan storms from busy trees.
+            if monitor_allows_refresh(s.view, s.root, s.scan_active) {
+                let now = fsx.now_secs()
+                if s.last_auto_refresh == 0i64 || now - s.last_auto_refresh >= 3i64 {
+                    s.last_auto_refresh = now
+                    request_refresh(mut s, mut cmds)
+                }
+            }
+        }
         .StartupWake => {
             // The window exists now: attach the right-click row menu,
             // the whole-row click gesture and the treemap pointer gesture.
