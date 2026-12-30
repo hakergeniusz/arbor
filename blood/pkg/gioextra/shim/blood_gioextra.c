@@ -1,6 +1,7 @@
 /* Headerless C23 shim: only the GLib/GIO/GTK ABI needed by gioextra. */
 #include <stdint.h>
 #include <stddef.h>
+#include <stdio.h>
 #include <string.h>
 
 typedef int gboolean;
@@ -56,6 +57,17 @@ extern void gdk_clipboard_set_text(GdkClipboard *clipboard, const char *text);
 extern gboolean g_app_info_launch_default_for_uri(const char *uri, void *context, void *error);
 extern GFile *g_file_new_for_path(const char *path);
 extern gboolean g_file_trash(GFile *file, void *cancellable, void *error);
+extern void *g_file_monitor_directory(GFile *file, int flags, void *cancellable, void **error);
+extern int g_file_monitor_cancel(void *monitor);
+extern unsigned int g_source_remove(unsigned int tag);
+extern void g_error_free(void *error);
+
+/* GError ABI (GQuark domain is uint32, code int, message char*). */
+typedef struct {
+    uint32_t domain;
+    int code;
+    char *message;
+} BloodGError;
 
 extern GListModel *gtk_window_get_toplevels(void);
 extern void *g_list_model_get_item(GListModel *model, unsigned int position);
@@ -221,7 +233,13 @@ int32_t blood_gioextra_open_uri(const char *uri) {
 }
 int32_t blood_gioextra_trash_file(const char *path) {
     GFile *f = g_file_new_for_path(path);
-    gboolean ok = g_file_trash(f, NULL, NULL);
+    BloodGError *err = NULL;
+    gboolean ok = g_file_trash(f, NULL, (void **)&err);
+    if (!ok && err) {
+        fprintf(stderr, "arbor: g_file_trash(%s) failed: %s\n",
+                path ? path : "(null)", err->message ? err->message : "unknown");
+        g_error_free(err);
+    }
     g_object_unref(f);
     return ok ? 1 : 0;
 }
@@ -795,5 +813,86 @@ int32_t blood_gioextra_present_window(void) {
     GtkWidget *win = find_main_window();
     if (!win) return 0;
     gtk_window_present(win);
+    return 1;
+}
+
+// ---- Directory change monitor (live refresh) ----
+//
+// One non-recursive GFileMonitor on the scanned root. GIO already collapses
+// some event bursts; we additionally fold a burst into a single wake with a
+// short trailing timer so a build/checkout does not storm full rescans. The
+// Blood side re-checks the refresh policy (result view, idle scanner) and
+// throttles, then reconciles the viewed folder against the fresh tree.
+
+static void *g_dir_monitor = NULL;
+static unsigned int g_dir_debounce_src = 0;
+static uint32_t g_dir_wake_tag = 0;
+
+static int on_dir_change_settled(void *user_data) {
+    (void)user_data;
+    g_dir_debounce_src = 0;
+    if (g_dir_wake_tag != 0) (void)blood_gobj_idle_wake(g_dir_wake_tag, 0);
+    return 0; // one-shot source: G_SOURCE_REMOVE
+}
+
+static void on_dir_changed(void *monitor, void *file, void *other_file,
+                           int event_type, void *user_data) {
+    (void)monitor;
+    (void)file;
+    (void)other_file;
+    (void)event_type;
+    (void)user_data;
+    if (g_dir_wake_tag == 0) return;
+    if (g_dir_debounce_src != 0) {
+        (void)g_source_remove(g_dir_debounce_src);
+        g_dir_debounce_src = 0;
+    }
+    g_dir_debounce_src = g_timeout_add(350u, on_dir_change_settled, NULL);
+}
+
+static void dir_monitor_clear(void) {
+    if (g_dir_debounce_src != 0) {
+        (void)g_source_remove(g_dir_debounce_src);
+        g_dir_debounce_src = 0;
+    }
+    if (g_dir_monitor) {
+        (void)g_file_monitor_cancel(g_dir_monitor);
+        g_object_unref(g_dir_monitor);
+        g_dir_monitor = NULL;
+    }
+}
+
+// Start (or replace) the watched directory. An empty path only clears the
+// current watch. Returns 1 when a watch is active or was intentionally
+// cleared, 0 when GIO could not monitor the path; the app then relies on the
+// manual Refresh action and the post-trash/undo rescans.
+int32_t blood_gioextra_watch_directory(const char *path, uint32_t wake_tag) {
+    dir_monitor_clear();
+    g_dir_wake_tag = wake_tag;
+    if (!path || !*path) return 1;
+
+    GFile *f = g_file_new_for_path(path);
+    if (!f) return 0;
+
+    BloodGError *err = NULL;
+    void *mon = g_file_monitor_directory(f, 0 /* G_FILE_MONITOR_NONE */, NULL, (void **)&err);
+    g_object_unref(f);
+    if (!mon) {
+        if (err) {
+            fprintf(stderr, "arbor: directory monitor unavailable for %s: %s\n",
+                    path, err->message ? err->message : "unknown");
+            g_error_free(err);
+        }
+        return 0;
+    }
+    if (err) g_error_free(err);
+
+    g_dir_monitor = mon;
+    g_signal_connect_data(mon, "changed", (void (*)(void))on_dir_changed, NULL, NULL, 0);
+    return 1;
+}
+
+int32_t blood_gioextra_watch_cancel(void) {
+    dir_monitor_clear();
     return 1;
 }

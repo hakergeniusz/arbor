@@ -3,7 +3,10 @@
 #define _GNU_SOURCE
 #include <stdint.h>
 #include <stddef.h>
+#include <stdlib.h>
+#include <stdio.h>
 #include <string.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <dirent.h>
 #include <sys/stat.h>
@@ -151,4 +154,183 @@ int32_t blood_fsx_spawn_worker(uint64_t handle) {
     if (pthread_create(&thread, NULL, blood_fsx_worker_main, (void *)(uintptr_t)handle) != 0) return 0;
     pthread_detach(thread);
     return 1;
+}
+
+// ---- Canonical absolute path (realpath) ----
+
+int64_t blood_fsx_realpath(const char *path, uint8_t *out, size_t cap) {
+    if (!path || !out || cap == 0) return -1;
+    char *resolved = realpath(path, NULL);
+    if (!resolved) return -1;
+    size_t n = strlen(resolved);
+    if (n >= cap) { free(resolved); return -1; }
+    memcpy(out, resolved, n);
+    out[n] = '\0';
+    free(resolved);
+    return (int64_t)n;
+}
+
+// ---- Conservative restore move with cross-device fallback ----
+//
+// The common case (a same-device topdir Trash) is an atomic RENAME_NOREPLACE.
+// When the trash lives on another filesystem (e.g. a foreign mount fell back
+// to the home Trash, or vice versa), rename(2) fails with EXDEV. We then copy
+// the item into a unique staging name in the destination parent and publish it
+// with an atomic no-replace rename, so an existing destination is never
+// overwritten and a failed copy never leaves partial data at the final path.
+
+static int fsx_copy_tree(const char *src, const char *dst);
+
+static int fsx_copy_regular(const char *src, const char *dst, mode_t mode) {
+    int in = open(src, O_RDONLY | O_NOFOLLOW);
+    if (in < 0) return 0;
+    int out = open(dst, O_WRONLY | O_CREAT | O_EXCL, mode & 07777);
+    if (out < 0) { close(in); return 0; }
+    char buf[65536];
+    int ok = 1;
+    for (;;) {
+        ssize_t r = read(in, buf, sizeof(buf));
+        if (r < 0) { ok = 0; break; }
+        if (r == 0) break;
+        size_t off = 0;
+        while (off < (size_t)r) {
+            ssize_t w = write(out, buf + off, (size_t)r - off);
+            if (w <= 0) { ok = 0; break; }
+            off += (size_t)w;
+        }
+        if (!ok) break;
+    }
+    if (ok && fchmod(out, mode & 07777) != 0) { /* mode is best-effort */ }
+    if (close(in) != 0) ok = 0;
+    if (close(out) != 0) ok = 0;
+    if (!ok) (void)unlink(dst);
+    return ok;
+}
+
+static int fsx_copy_tree(const char *src, const char *dst) {
+    struct stat st;
+    if (lstat(src, &st) != 0) return 0;
+    if (S_ISLNK(st.st_mode)) {
+        size_t cap = (size_t)st.st_size + 1;
+        char *target = malloc(cap);
+        if (!target) return 0;
+        ssize_t n = readlink(src, target, cap);
+        if (n < 0) { free(target); return 0; }
+        target[n] = '\0';
+        int rc = symlink(target, dst);
+        free(target);
+        return rc == 0;
+    }
+    if (S_ISDIR(st.st_mode)) {
+        if (mkdir(dst, st.st_mode & 07777) != 0) return 0; // strict: never merge
+        DIR *d = opendir(src);
+        if (!d) return 0;
+        int ok = 1;
+        struct dirent *ent;
+        while ((ent = readdir(d)) != NULL) {
+            const char *name = ent->d_name;
+            if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) continue;
+            char *cs = NULL;
+            char *cd = NULL;
+            if (asprintf(&cs, "%s/%s", src, name) < 0 ||
+                asprintf(&cd, "%s/%s", dst, name) < 0) {
+                free(cs);
+                free(cd);
+                ok = 0;
+                break;
+            }
+            if (!fsx_copy_tree(cs, cd)) {
+                free(cs);
+                free(cd);
+                ok = 0;
+                break;
+            }
+            free(cs);
+            free(cd);
+        }
+        closedir(d);
+        return ok;
+    }
+    if (S_ISREG(st.st_mode)) return fsx_copy_regular(src, dst, st.st_mode);
+    if (S_ISFIFO(st.st_mode)) return mkfifo(dst, st.st_mode & 07777) == 0;
+    // Sockets and device nodes are not user-data trees Arbor restores.
+    return 0;
+}
+
+// Recursively remove a tree without following symlinks. Used only on paths the
+// restore flow itself created or on the trash copy being consumed.
+int32_t blood_fsx_remove_tree(const char *path) {
+    if (!path || !*path) return 0;
+    struct stat st;
+    if (lstat(path, &st) != 0) return 0;
+    if (S_ISDIR(st.st_mode)) {
+        DIR *d = opendir(path);
+        if (!d) return 0;
+        struct dirent *ent;
+        while ((ent = readdir(d)) != NULL) {
+            const char *name = ent->d_name;
+            if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) continue;
+            char *child = NULL;
+            if (asprintf(&child, "%s/%s", path, name) < 0) continue;
+            (void)blood_fsx_remove_tree(child);
+            free(child);
+        }
+        closedir(d);
+        return rmdir(path) == 0 ? 1 : 0;
+    }
+    return unlink(path) == 0 ? 1 : 0;
+}
+
+static char *fsx_parent_dir(const char *path) {
+    const char *slash = strrchr(path, '/');
+    if (!slash) return strdup(".");
+    if (slash == path) return strdup("/");
+    return strndup(path, (size_t)(slash - path));
+}
+
+// Returns 1 on same-filesystem rename, 2 after cross-device copy+remove,
+// 0 when the destination exists or the restore could not be completed.
+int32_t blood_fsx_restore_move(const char *from, const char *to) {
+    if (!from || !to || !*from || !*to) return 0;
+    struct stat st;
+    if (lstat(to, &st) == 0) return 0; // conservative: never overwrite
+
+    long rc = syscall(SYS_renameat2, AT_FDCWD, from, AT_FDCWD, to, RENAME_NOREPLACE);
+    if (rc == 0) return 1;
+    if (errno != EXDEV) return 0;
+
+    // Cross-device: stage a copy next to the destination, then publish atomically.
+    char *parent = fsx_parent_dir(to);
+    if (!parent) return 0;
+    const char *sep = (parent[0] == '/' && parent[1] == '\0') ? "" : "/";
+    char *stage = NULL;
+    for (int attempt = 0; attempt < 32; attempt++) {
+        if (asprintf(&stage, "%s%s.arbor-restore-%ld-%d", parent, sep,
+                     (long)getpid(), attempt) < 0) {
+            stage = NULL;
+            break;
+        }
+        struct stat sg;
+        if (lstat(stage, &sg) != 0) break; // unique absent staging name
+        free(stage);
+        stage = NULL;
+    }
+    free(parent);
+    if (!stage) return 0;
+
+    if (!fsx_copy_tree(from, stage)) {
+        (void)blood_fsx_remove_tree(stage);
+        free(stage);
+        return 0;
+    }
+    if (syscall(SYS_renameat2, AT_FDCWD, stage, AT_FDCWD, to, RENAME_NOREPLACE) != 0) {
+        (void)blood_fsx_remove_tree(stage);
+        free(stage);
+        return 0;
+    }
+    free(stage);
+    // The destination is now complete. Removing the trash copy is best effort:
+    // a failure leaves an extra copy in the Trash but loses no user data.
+    (void)blood_fsx_remove_tree(from);
+    return 2;
 }

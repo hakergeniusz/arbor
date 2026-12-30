@@ -344,6 +344,18 @@ test "trash_recorded_path_and_conservative_restore" {
     }
 }
 
+test "trash_undo_record_root_device_walk_terminates" {
+    provide { std.sys.Host, fsx.Sys } {
+        // Regression: parent_path("/") == "/" so the device walk used to loop
+        // forever for any item on the root filesystem.
+        let rec = undo_record("/")
+        assert rec.original == "/"
+        assert rec.search_dirs.len() >= 2u64
+        assert rec.search_dirs[0u64].starts_with("/.Trash-")
+        assert rec.search_dirs[1u64].starts_with("/.Trash/")
+    }
+}
+
 test "breadcrumb_paths_split_from_root" {
     let crumbs = breadcrumb_paths("/tmp/arbor/docs")
     assert crumbs.len() == 3u64
@@ -424,4 +436,187 @@ test "shortcut_search_matches_labels_and_accels" {
     assert shortcut_matches("refresh", "Refresh Current Location", "Ctrl+R")
     assert !shortcut_matches("trash", "Show Help", "F1")
     assert !shortcut_matches("F10", "Quit", "Ctrl+Q")
+}
+
+test "path_normalize_collapses_dot_components" {
+    assert normalize_path("") == ""
+    assert normalize_path("/") == "/"
+    assert normalize_path("/a/b/../c") == "/a/c"
+    assert normalize_path("/a/./b//c/") == "/a/b/c"
+    assert normalize_path("/a/../../b") == "/b"
+    assert normalize_path("/a/b/..") == "/a"
+    assert normalize_path("a/b/../c") == "a/c"
+    assert normalize_path("../a") == "../a"
+    assert normalize_path("a/../../b") == "../b"
+}
+
+test "trash_dir_top_and_recorded_path_resolution" {
+    // Per-user topdir trash: <top>/.Trash-$uid
+    assert trash_top_for_dir("/mnt/d/.Trash-1000") == "/mnt/d"
+    // Admin-shared topdir trash: <top>/.Trash/$uid
+    assert trash_top_for_dir("/mnt/d/.Trash/1000") == "/mnt/d"
+    // Home Trash records absolute Path= values, so it has no device top.
+    assert trash_top_for_dir("/home/u/.local/share/Trash") == ""
+    assert trash_top_for_dir("/mnt/d/.Trash") == ""
+    assert trash_top_for_dir("/mnt/d/regular") == ""
+
+    assert resolve_recorded_path("/abs/path", "/home/u/.local/share/Trash") == "/abs/path"
+    // Foreign-partition topdir trash records Path= relative to the mount top.
+    assert resolve_recorded_path("photos/a.jpg", "/mnt/d/.Trash-1000") == "/mnt/d/photos/a.jpg"
+    assert resolve_recorded_path("photos/a.jpg", "/mnt/d/.Trash/1000") == "/mnt/d/photos/a.jpg"
+    assert resolve_recorded_path("./photos/../a.jpg", "/mnt/d/.Trash-1000") == "/mnt/d/a.jpg"
+    // Without a device top (home Trash) a relative value is only normalized.
+    assert resolve_recorded_path("rel/a.jpg", "/home/u/.local/share/Trash") == "rel/a.jpg"
+}
+
+test "candidate_trash_dirs_ordering" {
+    let dirs = candidate_trash_dirs("/mnt/d", "1000", "/home/u/.local/share/Trash")
+    assert dirs.len() == 3u64
+    assert dirs[0u64] == "/mnt/d/.Trash-1000"
+    assert dirs[1u64] == "/mnt/d/.Trash/1000"
+    assert dirs[2u64] == "/home/u/.local/share/Trash"
+
+    let no_home = candidate_trash_dirs("/", "0", "")
+    assert no_home.len() == 2u64
+    assert no_home[0u64] == "/.Trash-0"
+    assert no_home[1u64] == "/.Trash/0"
+
+    let no_top = candidate_trash_dirs("", "1000", "/h/Trash")
+    assert no_top.len() == 1u64
+    assert no_top[0u64] == "/h/Trash"
+}
+
+test "monitor_refresh_policy_gates" {
+    // Only the open result view, with a scanned root and no running scan,
+    // may auto-refresh. Start/prefs/shortcuts/about views never do.
+    assert monitor_allows_refresh(1u8, "/root", false)
+    assert !monitor_allows_refresh(0u8, "/root", false)
+    assert !monitor_allows_refresh(2u8, "/root", false)
+    assert !monitor_allows_refresh(3u8, "/root", false)
+    assert !monitor_allows_refresh(4u8, "/root", false)
+    assert !monitor_allows_refresh(1u8, "", false)
+    assert !monitor_allows_refresh(1u8, "/root", true)
+}
+
+test "surviving_path_walks_to_nearest_ancestor" {
+    let t = Tree.new_dir(EntryMeta { name: "scan", path: "/scan", is_dir: true })
+    let _ = Tree.merge_entries(mut t, [
+        EntryMeta { name: "a", path: "/scan/a", is_dir: true },
+        EntryMeta { name: "c", path: "/scan/c", is_dir: true },
+    ])
+    let _ = Tree.merge_entries(mut t, [
+        EntryMeta { name: "b", path: "/scan/a/b", is_dir: true },
+    ])
+
+    // Still present: returned unchanged.
+    assert surviving_path(t, "/scan/a/b", "/scan") == "/scan/a/b"
+    assert surviving_path(t, "/scan", "/scan") == "/scan"
+    // Deleted leaf: nearest surviving ancestor wins.
+    assert surviving_path(t, "/scan/a/b/deep/file", "/scan") == "/scan/a/b"
+    assert surviving_path(t, "/scan/c/gone", "/scan") == "/scan/c"
+    assert surviving_path(t, "/scan/gone", "/scan") == "/scan"
+    // Outside the tree or empty: scan root fallback.
+    assert surviving_path(t, "/outside/x", "/scan") == "/scan"
+    assert surviving_path(t, "", "/scan") == "/scan"
+}
+
+test "trash_find_entry_resolves_relative_topdir_records" {
+    provide { std.sys.Host, fsx.Sys } {
+        let td = std.r#test.TempDir.with_prefix("arbor-foreign-trash-")?
+        defer td.close_quiet()
+        let top = td.path()
+
+        // Layout A: <top>/.Trash-<uid>, Path= relative to <top>.
+        let ta = "$top/.Trash-1000"
+        try { std.sys.Fs.make_dir_all("$ta/files")? } catch { std.sys.IoError { .. } => {} }
+        try { std.sys.Fs.make_dir_all("$ta/info")? } catch { std.sys.IoError { .. } => {} }
+        try { std.sys.Fs.write("$ta/files/victim.txt", std.bytes.of_str("x"))? } catch { std.sys.IoError { .. } => {} }
+        try {
+            std.sys.Fs.write("$ta/info/victim.txt.trashinfo",
+                std.bytes.of_str("[Trash Info]\nPath=foreign/deep/victim.txt\nDeletionDate=2026-01-01T10:00:00\n"))?
+        } catch { std.sys.IoError { .. } => {} }
+
+        let original = "$top/foreign/deep/victim.txt"
+        let entry = find_entry(TrashRecord { original: original.clone(), search_dirs: [ta.clone()] }).get()?
+        assert entry.item_name == "victim.txt"
+        assert entry.files_dir == "$ta/files"
+
+        // A relative record must not match a different original path.
+        assert find_entry(TrashRecord { original: "$top/foreign/deep/other.txt", search_dirs: [ta.clone()] }).is_none()
+
+        // An absolute Path= inside a topdir trash still matches directly.
+        try { std.sys.Fs.write("$ta/files/abs.txt", std.bytes.of_str("y"))? } catch { std.sys.IoError { .. } => {} }
+        try {
+            std.sys.Fs.write("$ta/info/abs.txt.trashinfo",
+                std.bytes.of_str("[Trash Info]\nPath=$top/abs/orig.txt\n"))?
+        } catch { std.sys.IoError { .. } => {} }
+        let abs_entry = find_entry(TrashRecord { original: "$top/abs/orig.txt", search_dirs: [ta.clone()] }).get()?
+        assert abs_entry.item_name == "abs.txt"
+
+        // Layout B: <top>/.Trash/<uid> (shared admin trash layout).
+        let tb = "$top/.Trash/1000"
+        try { std.sys.Fs.make_dir_all("$tb/files")? } catch { std.sys.IoError { .. } => {} }
+        try { std.sys.Fs.make_dir_all("$tb/info")? } catch { std.sys.IoError { .. } => {} }
+        try { std.sys.Fs.write("$tb/files/v.txt", std.bytes.of_str("z"))? } catch { std.sys.IoError { .. } => {} }
+        try {
+            std.sys.Fs.write("$tb/info/v.txt.trashinfo",
+                std.bytes.of_str("[Trash Info]\nPath=other/v.txt\n"))?
+        } catch { std.sys.IoError { .. } => {} }
+        let b_entry = find_entry(TrashRecord { original: "$top/other/v.txt", search_dirs: [tb.clone()] }).get()?
+        assert b_entry.item_name == "v.txt"
+        assert b_entry.files_dir == "$tb/files"
+    }
+}
+
+test "trash_undo_record_pins_same_device_top" {
+    provide { std.sys.Host, fsx.Sys } {
+        let td = std.r#test.TempDir.with_prefix("arbor-device-top-")?
+        defer td.close_quiet()
+        let f = "${td.path()}/item.txt"
+        try { std.sys.Fs.write(f, std.bytes.of_str("data"))? } catch { std.sys.IoError { .. } => {} }
+
+        let dev_top = top_device_root(f)
+        assert !dev_top.is_empty()
+        assert path_starts_with(f, dev_top)
+        // The walk returns the highest same-device ancestor; re-running is stable.
+        assert top_device_root(dev_top) == dev_top
+
+        let rec = undo_record(f)
+        let canonical = fsx.realpath(f) ?? f.clone()
+        assert rec.original == canonical
+        assert rec.search_dirs.len() >= 2u64
+        let uid = "${fsx.geteuid()}"
+        assert rec.search_dirs[0u64] == join_path(dev_top, ".Trash-$uid")
+        assert rec.search_dirs[1u64] == join_path(join_path(dev_top, ".Trash"), uid)
+    }
+}
+
+test "trash_find_entry_matches_canonical_alias_spelling" {
+    provide { std.sys.Host, fsx.Sys } {
+        let td = std.r#test.TempDir.with_prefix("arbor-alias-trash-")?
+        defer td.close_quiet()
+        let top = td.path()
+        let dir = "$top/.Trash-1000"
+        try { std.sys.Fs.make_dir_all("$dir/files")? } catch { std.sys.IoError { .. } => {} }
+        try { std.sys.Fs.make_dir_all("$dir/info")? } catch { std.sys.IoError { .. } => {} }
+        try { std.sys.Fs.write("$dir/files/f.txt", std.bytes.of_str("x"))? } catch { std.sys.IoError { .. } => {} }
+        // GIO recorded the resolved spelling; the UI kept the as-selected one.
+        try {
+            std.sys.Fs.write("$dir/info/f.txt.trashinfo",
+                std.bytes.of_str("[Trash Info]\nPath=$top/real/location/f.txt\n"))?
+        } catch { std.sys.IoError { .. } => {} }
+
+        let typed = "$top/typed/link/location/f.txt"
+        let canonical = "$top/real/location/f.txt"
+
+        // Without the alias the two spellings do not match.
+        assert find_entry(TrashRecord { original: typed.clone(), search_dirs: [dir.clone()] }).is_none()
+        // With the canonical alias the entry is found.
+        let entry = find_entry(TrashRecord {
+            original: typed,
+            search_dirs: [dir.clone()],
+            original_alias: canonical,
+        }).get()?
+        assert entry.item_name == "f.txt"
+    }
 }

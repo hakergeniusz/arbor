@@ -24,6 +24,8 @@ pub extern service Sys {
     fn clipboard_get_text(out: [u8]) -> i64 = "blood_gioextra_clipboard_get_text"
     fn open_uri(uri: std.ffi.CStr) -> i32 = "blood_gioextra_open_uri"
     fn trash_file(path: std.ffi.CStr) -> i32 = "blood_gioextra_trash_file"
+    fn watch_directory(path: std.ffi.CStr, wake_tag: u32) -> i32 = "blood_gioextra_watch_directory"
+    fn watch_cancel() -> i32 = "blood_gioextra_watch_cancel"
     fn free_string(raw: u64) = "blood_gioextra_free_string"
     fn free_strv(raw: u64) = "blood_gioextra_free_strv"
     fn install_row_menu(wake_tag: u32) -> i32 = "blood_gioextra_install_row_menu"
@@ -120,6 +122,19 @@ pub fn open_uri(uri: str) -> bool needs { Sys } {
 }
 pub fn trash_file(path: str) -> bool needs { Sys } {
     provide { std.mem.Arena } { Sys.trash_file(to_cstr(path)) != 0i32 }
+}
+
+/// Start a best-effort non-recursive change watch on `path`; coalesced bursts
+/// wake `wake_tag`. Returns false when GIO cannot monitor the location (for
+/// example a foreign mount without change notification); manual Refresh still
+/// works there. Watching a new path replaces the previous watch.
+pub fn watch_directory(path: str, wake_tag: u32) -> bool needs { Sys } {
+    provide { std.mem.Arena } { Sys.watch_directory(to_cstr(path), wake_tag) != 0i32 }
+}
+
+/// Stop the active directory watch and drop any pending debounced wake.
+pub fn watch_cancel() needs { Sys } {
+    let _ = Sys.watch_cancel()
 }
 
 /// Attach the secondary-click (right-click) row context menu to the main window.
