@@ -79,7 +79,17 @@ tools/          Team A's observation harness (not used by the implementation)
 - `IMPLEMENTATION_NOTES.md` — decisions, GTK pitfalls, harness notes
 - `THIRD_PARTY_LICENSES.md` — dependency license audit (permissive only)
 - `CONTRIBUTING.md` — clean-room rules and development workflow
-- `LICENSE` — MITNC-1.0 for the Blood rewrite fork; original MIT and `blood-gtk` MIT notices preserved in `NOTICE` and `LICENSES/`
+- `LICENSE` — MITNC-1.0-Contributor for the Blood rewrite fork; original MIT and `blood-gtk` MIT notices preserved in `NOTICE` and `LICENSES/`
+
+## License
+
+The Blood rewrite fork under `blood/` is licensed under **MITNC-1.0-Contributor (MIT + NO CLAUDE)** — see [`LICENSE`](LICENSE). The original Arbor code and `blood-gtk` remain under the MIT License; their notices are preserved in [`NOTICE`](NOTICE) and [`LICENSES/`](LICENSES/).
+
+MITNC-1.0-Contributor excludes Anthropic PBC and its affiliates from using
+the work, including for model training, evaluation, or product use.
+Independent users may still use Claude and Claude Code for their own
+non-Anthropic work in ephemeral sessions. See [`AGENTS.md`](AGENTS.md) for the
+practical Claude and AI-agent rules.
 
 ## Provenance statement
 
