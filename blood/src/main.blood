@@ -13,6 +13,10 @@ const LEGAL_URL: str = "https://github.com/hakergeniusz/arbor/blob/main/LICENSE"
 priv const WAKE_ROW_MENU: u32 = 2u32
 priv const WAKE_STARTUP: u32 = 3u32
 priv const WAKE_CHART_CLICK: u32 = 4u32
+priv const WAKE_INSTANCE: u32 = 5u32
+priv const WAKE_UNDO_TOAST: u32 = 6u32
+priv const WAKE_ROW_CLICK: u32 = 7u32
+priv const WAKE_TRASH_CONFIRM: u32 = 8u32
 
 const MENU_ITEMS: [adw.app.MenuItem; 6] = [
     adw.app.MenuItem { label: "Scan Folder…", action: "scan_folder", accel: "<Control>o" },
@@ -23,7 +27,20 @@ const MENU_ITEMS: [adw.app.MenuItem; 6] = [
     adw.app.MenuItem { label: "About Arbor", action: "about", accel: "" },
 ]
 
-const APP_CSS: str = ".infobar { background: alpha(currentColor, 0.07); border-radius: 8px; padding: 6px 10px; } .mini-badge { background: alpha(currentColor, 0.12); border-radius: 8px; padding: 2px 6px; font-size: 12px; } .hue_0 { color: #e01b24; } .hue_1 { color: #ff7800; } .hue_2 { color: #c88800; } .hue_3 { color: #2ec27e; } .hue_4 { color: #3584e4; } .hue_5 { color: #9141ac; } .hue_6 { color: #c061cb; } .hue_7 { color: #986a44; } .error-text { color: #e01b24; } button.row-name { padding: 2px 4px; min-height: 26px; } button.mini-badge { padding: 2px 5px; min-height: 22px; } .start-card { background: @card_bg_color; border: 1px solid alpha(currentColor, 0.12); border-radius: 12px; }"
+const APP_CSS: str = ".infobar { background: alpha(currentColor, 0.09); border-radius: 0; padding: 7px 10px; font-weight: 600; } .mini-badge { padding: 1px 6px; min-height: 16px; min-width: 44px; border-radius: 8px; font-size: 11px; } progressbar.usage-bar > trough { min-height: 8px; border-radius: 4px; background: alpha(currentColor, 0.12); border: none; } progressbar.usage-bar > trough > progress { min-height: 8px; border-radius: 4px; background: @accent_bg_color; } .hue_0 { color: #e01b24; } .hue_1 { color: #ff7800; } .hue_2 { color: #c88800; } .hue_3 { color: #2ec27e; } .hue_4 { color: #3584e4; } .hue_5 { color: #9141ac; } .hue_6 { color: #c061cb; } .hue_7 { color: #986a44; } .error-text { color: #e01b24; } .unmeasured { color: #e5a50a; } button.row-name { padding: 2px 4px; min-height: 26px; } .start-card { background: @card_bg_color; border: 1px solid alpha(currentColor, 0.12); border-radius: 12px; } .disc { background: alpha(currentColor, 0.10); border-radius: 999px; padding: 11px; } .arbor-start-row:hover { background: alpha(currentColor, 0.06); border-radius: 8px; } .selected-row { background: alpha(@accent_bg_color, 0.18); border-radius: 6px; } .location-pill { background: alpha(currentColor, 0.08); border-radius: 10px; padding: 4px 10px; } .crumb-current { font-weight: 600; } .sort-active { font-weight: 600; } .row-spacer { min-width: 24px; }"
+
+/// Extend the static stylesheet with one fill-level class per integer percent
+/// so the row percentage pill renders a proportional blue mini bar.
+priv fn app_css() -> str {
+    let css = APP_CSS.clone()
+    let i: u64 = 0u64
+    while i <= 100u64 {
+        let text = if i >= 50u64 { "white" } else { "currentColor" }
+        css.push("button.mini-badge.pct_${i} { background-image: linear-gradient(to right, @accent_bg_color 0%, @accent_bg_color ${i}%, alpha(currentColor, 0.12) ${i}%, alpha(currentColor, 0.12) 100%); color: ${text}; }")
+        i += 1u64
+    }
+    css
+}
 
 pub struct Row {
     pub node_index: u64 = 0u64
@@ -41,6 +58,8 @@ pub struct Row {
     pub items_label: str = ""
     pub day_label: str = ""
     pub percent_label: str = ""
+    pub percent: f64 = 0.0f64
+    pub measured: bool = true
     pub hue: u8 = 0u8
     pub error: bool = false
 }
@@ -89,6 +108,7 @@ pub struct State {
     pub scan_last_rows_ns: u64 = 0u64
     pub from_cache: bool = false
     pub initial_path: str = ""
+    pub window_title: str = ""
 }
 
 @derive(Eq, Show)
@@ -106,6 +126,10 @@ pub enum Msg {
     RowMenuWake
     ChartClickWake
     StartupWake
+    InstanceWake
+    ToastUndoWake
+    RowClickWake
+    TrashConfirmWake
     NavigateUp
     SelectRow { path: str }
     SortBy { key: u8 }
@@ -116,7 +140,6 @@ pub enum Msg {
     OpenSelected
     CopySelected
     AskTrash
-    ConfirmTrash
     UndoTrash
     RemoveIgnore { index: u32 }
     AddIgnore
@@ -234,6 +257,26 @@ priv fn display_name(s: State, path: str) -> str {
     leaf_name(path)
 }
 
+priv fn location_icon(s: State, path: str) -> str {
+    if !s.home.is_empty() && path == s.home { return "user-home-symbolic" }
+    for m in s.mounts { if m.root == path { return "drive-harddisk-symbolic" } }
+    if path == "/" { return "drive-harddisk-symbolic" }
+    "folder-symbolic"
+}
+
+/// Keep the window manager title in sync with the view (docs/02 §8).
+priv fn sync_title(mut s: State) needs { gioextra.Sys } {
+    let t = if s.view == 1u8 && !s.current.is_empty() {
+        display_name(s, s.current)
+    } else {
+        "Devices & Locations"
+    }
+    if t != s.window_title {
+        s.window_title = t.clone()
+        let _ = gioextra.set_window_title(t)
+    }
+}
+
 priv fn sort_children(s: State, kids: Vec<u64>) -> Vec<u64> {
     let out = kids.clone()
     out.sort_by { a, b =>
@@ -286,6 +329,8 @@ priv fn row_for_node(s: State, ci: u64, depth: u64, total: u64, now: i64) -> Row
         items_label: if s.tree.nodes[ci].error { "" } else { items(s.tree.nodes[ci].items, 0i32) },
         day_label: day,
         percent_label: percent_label(s.tree.nodes[ci].size, total),
+        percent: if total > 0u64 { s.tree.nodes[ci].size.to_f64() / total.to_f64() } else { 0.0f64 },
+        measured: s.tree.nodes[ci].measured,
         hue: hue_for_path(s, path),
         error: s.tree.nodes[ci].error,
     }
@@ -339,6 +384,8 @@ priv fn build_rows(mut s: State) needs { fsx.Sys } {
         items_label: items(s.tree.nodes[idx].items, 0i32),
         day_label: day,
         percent_label: "",
+        percent: 0.0f64,
+        measured: true,
         hue: 8u8,
         error: s.tree.nodes[idx].error,
     })
@@ -397,11 +444,16 @@ priv fn draw_rings_node(s: State, mut d: gtk.CanvasDraw, node: u64, names: [str]
         let cg = if hovered { std.f64.min(1.0, cg0 + 0.25) } else { cg0 }
         let cb = if hovered { std.f64.min(1.0, cb0 + 0.25) } else { cb0 }
         let col = gtk.Rgba { r: cr.to_f32(), g: cg.to_f32(), b: cb.to_f32(), a: 1.0f32 }
-        let r = center_r + (depth.to_f32() + 0.5f32) * ring_w
+        // Top-level children sit on the outermost band; descendants nest inward.
+        let r = center_r + ((RING_BANDS - 1u64 - depth).to_f32() + 0.5f32) * ring_w
+        let selected = s.selected_path == s.tree.nodes[ci].path
+        let mid = (cur + cspan * 0.5f64 - 90.0f64) * std.f64.PI / 180.0f64
+        let ox = if selected { (std.f64.cos(mid) * 4.0f64).to_f32() } else { 0.0f32 }
+        let oy = if selected { (std.f64.sin(mid) * 4.0f64).to_f32() } else { 0.0f32 }
         let gap = if cspan > 0.8 { 0.35f64 } else { 0.0f64 }
         let a0 = ((cur + gap - 90.0f64) * std.f64.PI / 180.0f64).to_f32()
         let a1 = ((cur + cspan - gap - 90.0f64) * std.f64.PI / 180.0f64).to_f32()
-        if a1 > a0 { d.arc(cx, cy, r, a0, a1, ring_w - 1.2f32, col) }
+        if a1 > a0 { d.arc(cx + ox, cy + oy, r, a0, a1, ring_w - 1.2f32, col) }
         if depth + 1u64 < RING_BANDS {
             draw_rings_node(s, mut d, ci, names, cx, cy, center_r, ring_w, depth + 1u64, cur, cspan)
         }
@@ -482,7 +534,7 @@ priv fn collect_treemap_hits(s: State, node: u64, x: f64, y: f64, w: f64, h: f64
     }
 }
 
-priv fn ring_hit_rec(s: State, node: u64, depth: u64, start_deg: f64, span_deg: f64, angle: f64, band: u64) -> Option<str> {
+priv fn ring_hit_rec(s: State, node: u64, depth: u64, start_deg: f64, span_deg: f64, angle: f64, target_depth: u64) -> Option<str> {
     if depth >= RING_BANDS || node >= s.tree.nodes.len() { return .None }
     let kids = sort_children(s, s.tree.nodes[node].children.clone())
     if kids.is_empty() { return .None }
@@ -496,12 +548,12 @@ priv fn ring_hit_rec(s: State, node: u64, depth: u64, start_deg: f64, span_deg: 
         let cspan = span_deg * (sz.to_f64() / total.to_f64())
         if cspan < 0.08 { continue }
         let gap = if cspan > 0.8 { 0.35f64 } else { 0.0f64 }
-        if depth == band {
+        if depth == target_depth {
             if angle >= cur + gap && angle <= cur + cspan - gap {
                 return .Some(s.tree.nodes[ci].path.clone())
             }
         } else if depth + 1u64 < RING_BANDS {
-            let nested = ring_hit_rec(s, ci, depth + 1u64, cur, cspan, angle, band)
+            let nested = ring_hit_rec(s, ci, depth + 1u64, cur, cspan, angle, target_depth)
             if nested is .Some(hit) { return .Some(hit) }
         }
         cur += cspan
@@ -519,8 +571,9 @@ priv fn ring_hit(s: State, x: f64, y: f64) -> Option<str> {
     if dist < center_r || dist >= 172.0f64 { return .None }
     let band = std.f64.floor((dist - center_r) / ring_w).to_u64()
     if band >= RING_BANDS { return .None }
+    let target_depth = RING_BANDS - 1u64 - band
     let angle = std.f64.rem_euclid(std.f64.atan2(dy, dx) * 180.0 / std.f64.PI + 90.0, 360.0)
-    ring_hit_rec(s, idx, 0u64, 0.0f64, 360.0f64, angle, band)
+    ring_hit_rec(s, idx, 0u64, 0.0f64, 360.0f64, angle, target_depth)
 }
 
 priv fn handle_chart_hover(mut s: State) needs { fsx.Sys, gioextra.Sys } {
@@ -682,8 +735,6 @@ priv fn start_scan(mut s: State, path: str, use_cache: bool, mut cmds: adw.app.C
     s.hover_path = ""
     s.expanded.clear()
     s.view = 1u8
-    s.undo_original = ""
-    s.undo_dirs.clear()
     s.from_cache = false
     if use_cache && s.settings.cache_scans {
         if load(path) is .Some(snap) {
@@ -907,12 +958,12 @@ priv fn move_selection(mut s: State, delta: i64) {
     if s.chart_mode == 1u8 { build_canvas(mut s) }
 }
 
-priv fn activate_selected(mut s: State, mut cmds: adw.app.Cmds<Msg>)
+priv fn activate_path(mut s: State, path: str, mut cmds: adw.app.Cmds<Msg>)
     needs { fsx.Sys, fsx.Wake, gioextra.Sys, std.sys.Env, std.sys.Fs } {
-    if s.selected_path.is_empty() { return }
+    if path.is_empty() { return }
     let i: u64 = 0u64
     while i < s.rows.len() {
-        if s.rows[i].path == s.selected_path {
+        if s.rows[i].path == path {
             if s.rows[i].is_location {
                 // Activating the pinned location row goes to its parent.
                 if s.current != s.root && !s.root.is_empty() {
@@ -930,6 +981,11 @@ priv fn activate_selected(mut s: State, mut cmds: adw.app.Cmds<Msg>)
         }
         i += 1u64
     }
+}
+
+priv fn activate_selected(mut s: State, mut cmds: adw.app.Cmds<Msg>)
+    needs { fsx.Sys, fsx.Wake, gioextra.Sys, std.sys.Env, std.sys.Fs } {
+    activate_path(mut s, s.selected_path.clone(), mut cmds)
 }
 
 priv fn crumb_label(s: State, path: str) -> str {
@@ -951,16 +1007,65 @@ priv fn copy_selected(mut s: State, mut cmds: adw.app.Cmds<Msg>) needs { gioextr
     }
 }
 
-priv fn ask_trash(mut s: State, mut cmds: adw.app.Cmds<Msg>) needs { fsx.Sys } {
-    if !s.selected_path.is_empty() {
-        let kind = if fsx.lstat(s.selected_path) is .Some(st) { if st.is_dir != 0i32 { "folder" } else { "file" } } else { "item" }
-        cmds.alert(adw.app.AlertOptions {
-            heading: "Move ${kind} to Trash?",
-            body: "${s.selected_path}\n\nThe item will be moved to the Trash and can be restored from there.",
-            cancel_label: "Cancel",
-            confirm_label: "Move to Trash",
-            appearance: .Destructive,
-        }, .ConfirmTrash)
+priv fn ask_trash(mut s: State) needs { fsx.Sys, gioextra.Sys } {
+    if s.selected_path.is_empty() { return }
+    let p = s.selected_path.clone()
+    let kind = if fsx.lstat(p) is .Some(st) { if st.is_dir != 0i32 { "folder" } else { "file" } } else { "item" }
+    let name = leaf_name(p)
+    let label = if kind == "file" { "File" } else { "Folder" }
+    let explanation = if kind == "file" {
+        "The file will be moved to the Trash. You can restore it from the Trash later."
+    } else {
+        "The folder and all of its contents will be moved to the Trash. You can restore it from the Trash later."
+    }
+    let body = "${label}: ${name}\nPath: ${p}\n\n${explanation}"
+    // R3: the shim's confirm dialog defaults to Cancel; only the explicit
+    // destructive response wakes us with a pending confirmation.
+    let _ = gioextra.confirm_dialog("Move ${kind} to Trash?", body, "Cancel", "Move to Trash", WAKE_TRASH_CONFIRM)
+}
+
+priv fn perform_trash(mut s: State, mut cmds: adw.app.Cmds<Msg>)
+    needs { fsx.Sys, fsx.Wake, gioextra.Sys, std.sys.Env, std.sys.Fs } {
+    if s.selected_path.is_empty() { return }
+    let path = s.selected_path.clone()
+    let st = fsx.lstat(path)
+    if st is .None {
+        cmds.toast("Item no longer exists", 3u32)
+        s.selected_path = ""
+        return
+    }
+    let is_dir = match st { .Some(meta) => meta.is_dir != 0i32, .None => false }
+    let kind = if is_dir { "folder" } else { "file" }
+    let record = undo_record(path)
+    if trash(path) {
+        s.undo_original = path.clone()
+        s.undo_dirs = record.search_dirs.clone()
+        s.selected_path = ""
+        if !gioextra.show_undo_toast("Moved to Trash", 5u32, "Undo", WAKE_UNDO_TOAST) {
+            cmds.toast("Moved to Trash", 3u32)
+        }
+        if !s.root.is_empty() { start_scan(mut s, s.root.clone(), false, mut cmds) }
+    } else {
+        cmds.toast("Failed to move ${kind} to Trash", 3u32)
+    }
+}
+
+priv fn undo_trash(mut s: State, mut cmds: adw.app.Cmds<Msg>)
+    needs { fsx.Sys, fsx.Wake, gioextra.Sys, std.sys.Env, std.sys.Fs } {
+    if s.undo_original.is_empty() { return }
+    let original = s.undo_original.clone()
+    let record = TrashRecord { original: original.clone(), search_dirs: s.undo_dirs.clone() }
+    match find_entry(record) {
+        .Some(entry) => match restore(entry, original) {
+            .Ok(_) => {
+                s.undo_original = ""
+                s.undo_dirs.clear()
+                cmds.toast("Restored from Trash", 3u32)
+                if !s.root.is_empty() { start_scan(mut s, s.root.clone(), false, mut cmds) }
+            }
+            .Err(reason) => cmds.toast("Failed to restore from Trash: ${reason}", 3u32)
+        }
+        .None => cmds.toast("Failed to restore from Trash: entry not found", 3u32)
     }
 }
 
@@ -993,7 +1098,7 @@ priv fn handle_row_action(mut s: State, mut cmds: adw.app.Cmds<Msg>)
             s.selected_path = path
             if action == "open" { open_selected(mut s, mut cmds) }
             else if action == "copy" { copy_selected(mut s, mut cmds) }
-            else if action == "trash" { ask_trash(mut s, mut cmds) }
+            else if action == "trash" { ask_trash(mut s) }
         }
         .None => ()
     }
@@ -1011,6 +1116,10 @@ pub fn draw(s: State, mut v: adw.app.View<Msg>) {
     v.on_wake(WAKE_ROW_MENU, { _ => .RowMenuWake })
     v.on_wake(WAKE_STARTUP, { _ => .StartupWake })
     v.on_wake(WAKE_CHART_CLICK, { _ => .ChartClickWake })
+    v.on_wake(WAKE_INSTANCE, { _ => .InstanceWake })
+    v.on_wake(WAKE_UNDO_TOAST, { _ => .ToastUndoWake })
+    v.on_wake(WAKE_ROW_CLICK, { _ => .RowClickWake })
+    v.on_wake(WAKE_TRASH_CONFIRM, { _ => .TrashConfirmWake })
     v.on_file_result("scan", { r => .FileDone { tag: "scan", res: r.clone() } })
     v.on_file_result("ignore", { r => .FileDone { tag: "ignore", res: r.clone() } })
     v.shortcut("scan", "<Control>o", .Menu { action: "scan_folder" })
@@ -1146,13 +1255,16 @@ pub fn draw(s: State, mut v: adw.app.View<Msg>) {
                 v.css("main-menu")
             }
             v.scroll("start_scroll") { mut v =>
-                v.clamp("start_clamp", 580i32) { mut v =>
+                v.clamp("start_clamp", 628i32) { mut v =>
                 v.vbox("start_page", 12i32) { mut v =>
                     v.heading("This Device")
+                    v.xalign(0.0f32)
                     v.vbox("start_list", 0i32) { mut v =>
                         if !s.home.is_empty() {
                             v.hbox("start_home_row", 12i32) { mut v =>
-                                v.image("start_home_icon", "user-home-symbolic", 24i32)
+                                v.image("start_home_icon", "user-home-symbolic", 18i32)
+                                v.css("disc")
+                                v.align(.Center, .Center)
                                 v.vbox("start_home_text", 0i32) { mut v =>
                                     v.label("start_home_title", "Home Folder")
                                     v.xalign(0.0f32)
@@ -1162,11 +1274,13 @@ pub fn draw(s: State, mut v: adw.app.View<Msg>) {
                                     v.css("caption")
                                 }
                                 v.hexpand(true)
-                                v.button("start_home_go", "›", .ScanPath { path: s.home.clone() })
+                                v.icon_button("start_home_go", "go-next-symbolic", s.home.clone(), .ScanPath { path: s.home.clone() })
                                 v.css("flat")
-                                v.css("row-name")
+                                v.css("dim-label")
                             }
                             v.margin_all(10i32)
+                            v.tooltip(s.home.clone())
+                            v.css("arbor-start-row")
                         }
                         let mi: u64 = 0u64
                         while mi < s.mounts.len() {
@@ -1174,7 +1288,9 @@ pub fn draw(s: State, mut v: adw.app.View<Msg>) {
                             let frac = if m.total > 0u64 { ((m.total - m.available).to_f64() / m.total.to_f64()) } else { 0.0f64 }
                             v.vbox("mount_row_${mi}", 6i32) { mut v =>
                                 v.hbox("mount_top_${mi}", 12i32) { mut v =>
-                                    v.image("mount_icon_${mi}", "drive-harddisk-symbolic", 24i32)
+                                    v.image("mount_icon_${mi}", "drive-harddisk-symbolic", 18i32)
+                                    v.css("disc")
+                                    v.align(.Center, .Center)
                                     v.vbox("mount_text_${mi}", 0i32) { mut v =>
                                         v.label("mount_title_${mi}", m.name.clone())
                                         v.xalign(0.0f32)
@@ -1192,20 +1308,26 @@ pub fn draw(s: State, mut v: adw.app.View<Msg>) {
                                         v.css("dim-label")
                                         v.css("caption")
                                     }
-                                    v.button("mount_go_${mi}", "›", .ScanPath { path: m.root.clone() })
+                                    v.icon_button("mount_go_${mi}", "go-next-symbolic", m.root.clone(), .ScanPath { path: m.root.clone() })
                                     v.css("flat")
-                                    v.css("row-name")
+                                    v.css("dim-label")
                                 }
                                 v.progress(frac, "")
+                                v.css("usage-bar")
+                                v.margins(2i32, 0i32, 52i32, 36i32)
                             }
                             v.margin_all(10i32)
+                            v.tooltip(m.root.clone())
+                            v.css("arbor-start-row")
                             mi += 1u64
                         }
                         let ri: u64 = 0u64
                         while ri < s.settings.recents.len() {
                             let p = s.settings.recents[ri].clone()
                             v.hbox("recent_row_${ri}", 12i32) { mut v =>
-                                v.image("recent_icon_${ri}", "folder-symbolic", 24i32)
+                                v.image("recent_icon_${ri}", "folder-symbolic", 18i32)
+                                v.css("disc")
+                                v.align(.Center, .Center)
                                 v.vbox("recent_text_${ri}", 0i32) { mut v =>
                                     v.label("recent_title_${ri}", display_name(s, p.clone()))
                                     v.xalign(0.0f32)
@@ -1215,11 +1337,13 @@ pub fn draw(s: State, mut v: adw.app.View<Msg>) {
                                     v.css("caption")
                                 }
                                 v.hexpand(true)
-                                v.button("recent_go_${ri}", "›", .ScanPath { path: p.clone() })
+                                v.icon_button("recent_go_${ri}", "go-next-symbolic", p.clone(), .ScanPath { path: p.clone() })
                                 v.css("flat")
-                                v.css("row-name")
+                                v.css("dim-label")
                             }
                             v.margin_all(10i32)
+                            v.tooltip(p.clone())
+                            v.css("arbor-start-row")
                             ri += 1u64
                         }
                     }
@@ -1237,10 +1361,16 @@ pub fn draw(s: State, mut v: adw.app.View<Msg>) {
 
     v.toolbar_view("result_tv", "", "") { mut v =>
         v.header_button_start("back_btn", "go-previous-symbolic", "Back", .Back)
-        // Location breadcrumb: every segment is a button that navigates there.
-        let crumbs = breadcrumb_paths(s.current.clone())
+        // Location breadcrumb starts at the scanned location (not `/`) and
+        // grows as the user navigates into subfolders (docs/02 §3).
+        let crumbs = crumb_chain(s.root.clone(), s.current.clone())
         v.header_start { mut v =>
             v.hbox("crumbs", 2i32) { mut v =>
+                let icon = location_icon(s, s.current.clone())
+                if !icon.is_empty() {
+                    v.image("crumb_icon", icon, 16i32)
+                    v.css("dim-label")
+                }
                 let ci: u64 = 0u64
                 while ci < crumbs.len() {
                     let cp = crumbs[ci].clone()
@@ -1252,15 +1382,16 @@ pub fn draw(s: State, mut v: adw.app.View<Msg>) {
                     v.css("flat")
                     v.css("pill")
                     v.css("row-name")
-                    if cp == s.current { v.css("suggested-action") }
+                    if cp == s.current { v.css("crumb-current") } else { v.css("dim-label") }
                     v.tooltip(cp)
                     ci += 1u64
                 }
             }
+            v.css("location-pill")
             v.hexpand(true)
         }
         v.header_button_end("rescan_btn", "view-refresh-symbolic", "Refresh", .Rescan)
-        v.vbox("result_body", 6i32) { mut v =>
+        v.vbox("result_body", 0i32) { mut v =>
             v.label("infobar_lbl", "Files may take more space than shown")
             v.css("infobar")
             if s.scan_active {
@@ -1275,24 +1406,27 @@ pub fn draw(s: State, mut v: adw.app.View<Msg>) {
             v.hbox("result_panes", 0i32) { mut v =>
                 v.vbox("list_pane", 4i32) { mut v =>
                     v.hbox("col_header", 4i32) { mut v =>
-                        v.button("hdr_folder", "Folder", .SortBy { key: 0u8 })
+                        let f_mark = if s.sort_key == 0u8 { if s.sort_desc { " ▼" } else { " ▲" } } else { "" }
+                        v.button("hdr_folder", "Folder${f_mark}", .SortBy { key: 0u8 })
                         v.css("flat")
+                        if s.sort_key == 0u8 { v.css("sort-active") } else { v.css("dim-label") }
+                        v.label("hdr_folder_fill", "")
                         v.hexpand(true)
-                        v.button("hdr_size", "Size", .SortBy { key: 1u8 })
+                        let s_mark = if s.sort_key == 1u8 { if s.sort_desc { " ▼" } else { " ▲" } } else { "" }
+                        v.button("hdr_size", "Size${s_mark}", .SortBy { key: 1u8 })
                         v.css("flat")
+                        if s.sort_key == 1u8 { v.css("sort-active") } else { v.css("dim-label") }
                         v.size_request(74i32, -1i32)
-                        v.button("hdr_items", "Contents", .SortBy { key: 2u8 })
+                        let i_mark = if s.sort_key == 2u8 { if s.sort_desc { " ▼" } else { " ▲" } } else { "" }
+                        v.button("hdr_items", "Contents${i_mark}", .SortBy { key: 2u8 })
                         v.css("flat")
+                        if s.sort_key == 2u8 { v.css("sort-active") } else { v.css("dim-label") }
                         v.size_request(80i32, -1i32)
-                        v.button("hdr_mod", "Modified", .SortBy { key: 3u8 })
+                        let m_mark = if s.sort_key == 3u8 { if s.sort_desc { " ▼" } else { " ▲" } } else { "" }
+                        v.button("hdr_mod", "Modified${m_mark}", .SortBy { key: 3u8 })
                         v.css("flat")
+                        if s.sort_key == 3u8 { v.css("sort-active") } else { v.css("dim-label") }
                         v.size_request(70i32, -1i32)
-                    }
-                    if !s.selected_path.is_empty() {
-                        v.caption(s.selected_path.clone())
-                    }
-                    if !s.undo_original.is_empty() {
-                        v.pill("Undo Move to Trash", .UndoTrash)
                     }
                     v.scroll("rows_scroll") { mut v =>
                         if s.rows.is_empty() {
@@ -1308,33 +1442,35 @@ pub fn draw(s: State, mut v: adw.app.View<Msg>) {
                                             v.size_request((r.depth * 16u64).to_i32(), -1i32)
                                         }
                                         if r.is_location {
-                                            if s.current != s.root {
-                                                v.button("up_${i}", "↑", .NavigateUp)
+                                            if s.current != s.root && !s.root.is_empty() {
+                                                v.icon_button("up_${i}", "go-up-symbolic", "Up", .NavigateUp)
                                                 v.css("flat")
-                                                v.size_request(24i32, -1i32)
-                                            } else {
-                                                v.label("up_sp_${i}", "")
                                                 v.size_request(24i32, -1i32)
                                             }
                                         } else if r.is_dir {
-                                            v.button("exp_${i}", if r.expanded { "▼" } else { "▶" }, .ToggleExpand { path: r.path.clone() })
+                                            v.icon_button("exp_${i}", if r.expanded { "pan-down-symbolic" } else { "pan-end-symbolic" }, if r.expanded { "Collapse" } else { "Expand" }, .ToggleExpand { path: r.path.clone() })
                                             v.css("flat")
                                             v.size_request(24i32, -1i32)
                                         } else {
                                             v.label("exp_sp_${i}", "")
+                                            v.css("row-spacer")
                                             v.size_request(24i32, -1i32)
                                         }
                                         if !r.is_location {
+                                            let bucket = (r.percent * 100.0f64 + 0.5f64).to_u64()
+                                            let level = if bucket > 100u64 { 100u64 } else { bucket }
                                             v.button("pct_${i}", r.percent_label.clone(), .RowClick { path: r.path.clone(), is_dir: r.is_dir })
                                             v.css("flat")
                                             v.css("mini-badge")
+                                            v.css("pct_${level}")
                                             v.size_request(62i32, -1i32)
                                         }
                                         v.button("name_${i}", short_name(r.name.clone()), .RowClick { path: r.path.clone(), is_dir: r.is_dir })
                                         v.css("flat")
                                         v.css("row-name")
-                                        v.css("hue_${r.hue}")
                                         if r.error { v.css("error-text") }
+                                        else if r.is_dir && !r.measured { v.css("unmeasured") }
+                                        v.label("name_fill_${i}", "")
                                         v.hexpand(true)
                                         v.label("sz_${i}", r.size_label.clone())
                                         v.css("dim-label")
@@ -1347,8 +1483,12 @@ pub fn draw(s: State, mut v: adw.app.View<Msg>) {
                                         v.size_request(70i32, -1i32)
                                     }
                                     // Right-click menu target: the shim reads this class + tooltip.
+                                    // Whole-row click target: same class + tooltip (outside buttons).
                                     v.tooltip(r.path.clone())
-                                    if !r.is_location && !r.path.is_empty() { v.css("arbor-row") }
+                                    if !r.is_location && !r.path.is_empty() {
+                                        v.css("arbor-row")
+                                        if r.path == s.selected_path { v.css("selected-row") }
+                                    }
                                     i += 1u64
                                 }
                             }
@@ -1366,8 +1506,11 @@ pub fn draw(s: State, mut v: adw.app.View<Msg>) {
                         } else {
                             v.canvas("chart_canvas", 360i32, 360i32, s.canvas_cmds.view_of(), s.canvas_rev)
                             v.css("arbor-chart")
+                            v.align(.Center, .Center)
                         }
                         v.hbox("chart_toggles", 4i32) { mut v =>
+                            v.label("toggle_spacer", "")
+                            v.hexpand(true)
                             v.pill("Rings Chart", .SetChart { mode: 0u8 })
                             if s.chart_mode == 0u8 { v.css("suggested-action") }
                             v.pill("Treemap Chart", .SetChart { mode: 1u8 })
@@ -1379,8 +1522,8 @@ pub fn draw(s: State, mut v: adw.app.View<Msg>) {
             }
             v.hexpand(true)
             v.expand(.Both)
+            v.margin_all(8i32)
         }
-        v.margin_all(8i32)
     }
 }
 
@@ -1457,50 +1600,55 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: adw.app.Cmds<Msg>)
         .Home => s.view = 0u8
         .OpenSelected => open_selected(mut s, mut cmds)
         .CopySelected => copy_selected(mut s, mut cmds)
-        .AskTrash => ask_trash(mut s, mut cmds)
+        .AskTrash => ask_trash(mut s)
         .CrumbNavigate { path } => navigate_crumb(mut s, path, mut cmds)
         .RowMenuWake => handle_row_action(mut s, mut cmds)
         .ChartClickWake => {
             handle_chart_click(mut s)
             handle_chart_hover(mut s)
         }
-        .ConfirmTrash => {
-            if !s.selected_path.is_empty() {
-                let path = s.selected_path.clone()
-                let existed = fsx.lstat(path) is .Some(_)
-                if !existed {
-                    cmds.toast("Item no longer exists", 3u32)
-                    s.selected_path = ""
-                } else {
-                    let record = undo_record(path)
-                    if trash(path) {
-                        s.undo_original = path.clone()
-                        s.undo_dirs = record.search_dirs.clone()
-                        s.selected_path = ""
-                        cmds.toast("Moved to Trash", 3u32)
-                        if !s.root.is_empty() { start_scan(mut s, s.root.clone(), false, mut cmds) }
-                    } else { cmds.toast("Failed to move item to Trash", 3u32) }
-                }
-            }
+        .TrashConfirmWake => {
+            if gioextra.take_confirm() { perform_trash(mut s, mut cmds) }
         }
-        .UndoTrash => {
-            if !s.undo_original.is_empty() {
-                let original = s.undo_original.clone()
-                let record = TrashRecord { original: original.clone(), search_dirs: s.undo_dirs.clone() }
-                match find_entry(record) {
-                    .Some(entry) => match restore(entry, original) {
-                        .Ok(_) => {
-                            s.undo_original = ""
-                            s.undo_dirs.clear()
-                            cmds.toast("Restored from Trash", 3u32)
-                            if !s.root.is_empty() { start_scan(mut s, s.root.clone(), false, mut cmds) }
+        .ToastUndoWake => {
+            if gioextra.take_toast_action() { undo_trash(mut s, mut cmds) }
+        }
+        .RowClickWake => {
+            match gioextra.take_row_click() {
+                .Some(clicked) => {
+                    if s.view == 1u8 {
+                        activate_path(mut s, clicked, mut cmds)
+                    } else if !clicked.is_empty() {
+                        let stat = fsx.lstat(clicked)
+                        let is_dir = match stat { .Some(st) => st.is_dir != 0i32, .None => false }
+                        if is_dir {
+                            start_scan(mut s, clicked, true, mut cmds)
+                        } else {
+                            cmds.toast("“${clicked}” is not a valid folder", 3u32)
                         }
-                        .Err(reason) => cmds.toast("Failed to restore from Trash: ${reason}", 3u32)
                     }
-                    .None => cmds.toast("Failed to restore from Trash: entry not found", 3u32)
                 }
+                .None => ()
             }
         }
+        .InstanceWake => {
+            let _ = gioextra.present_window()
+            match gioextra.take_instance_text() {
+                .Some(p) => {
+                    if !p.is_empty() {
+                        let stat = fsx.lstat(p)
+                        let is_dir = match stat { .Some(st) => st.is_dir != 0i32, .None => false }
+                        if is_dir {
+                            start_scan(mut s, p, true, mut cmds)
+                        } else {
+                            cmds.toast("“${p}” is not a valid folder", 3u32)
+                        }
+                    }
+                }
+                .None => ()
+            }
+        }
+        .UndoTrash => undo_trash(mut s, mut cmds)
         .RemoveIgnore { index } => {
             let i = index.to_u64()
             if i < s.settings.ignored.len() {
@@ -1541,7 +1689,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: adw.app.Cmds<Msg>)
             } else if action == "shortcuts" {
                 s.view = 3u8
             } else if action == "help" {
-                let _ = gioextra.open_uri(HELP_URL)
+                if !gioextra.open_uri(HELP_URL) { cmds.toast("Failed to open help", 3u32) }
             } else if action == "about" {
                 s.view = 4u8
             } else if action == "issues" {
@@ -1578,9 +1726,10 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: adw.app.Cmds<Msg>)
         }
         .ScanWake => poll_scan(mut s, mut cmds)
         .StartupWake => {
-            // The window exists now: attach the right-click row menu and
-            // the treemap pointer gesture.
+            // The window exists now: attach the right-click row menu,
+            // the whole-row click gesture and the treemap pointer gesture.
             let _ = gioextra.install_row_menu(WAKE_ROW_MENU)
+            let _ = gioextra.install_row_clicks(WAKE_ROW_CLICK)
             let _ = gioextra.install_chart_gestures(WAKE_CHART_CLICK)
             if !s.initial_path.is_empty() {
                 let p = s.initial_path.clone()
@@ -1598,11 +1747,17 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: adw.app.Cmds<Msg>)
         .Quit => cmds.quit()
         .Noop => ()
     }
+    sync_title(mut s)
 }
 
 pub fn main() -> u8 needs { std.sys.Host } fails { gobject.GError } {
     provide { fsx.Sys, fsx.Wake, gioextra.Sys, gobject.Sys, gtk.Sys, adw.Sys } {
         let st = State.init()
+        // Single instance (docs/01 §9, S06): claim the well-known bus name;
+        // a second launch forwards its CLI folder to the running window and
+        // exits before creating any GTK window.
+        let inst = gioextra.instance_claim(BLOOD_APP_ID, "io.github.hakergeniusz.Arbor", "/io/github/hakergeniusz/Arbor", WAKE_INSTANCE, st.initial_path)
+        if inst == 0i32 { return 0u8 }
         let win_w = 960i32
         let win_h = 600i32
         match st.settings.window_size {
@@ -1616,10 +1771,10 @@ pub fn main() -> u8 needs { std.sys.Host } fails { gobject.GError } {
         }
         let cfg = adw.app.RunConfig {
             app_id: BLOOD_APP_ID,
-            title: "Arbor",
+            title: "Devices & Locations",
             width: win_w,
             height: win_h,
-            css: APP_CSS,
+            css: app_css(),
         }
         fsx.wake_main(WAKE_STARTUP, 0i64)
         let rc = adw.app.launch_with(cfg, st, draw, on)?

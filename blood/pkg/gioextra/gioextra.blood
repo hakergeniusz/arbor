@@ -35,6 +35,16 @@ pub extern service Sys {
     fn take_row_action(out: [u8]) -> i64 = "blood_gioextra_take_row_action"
     fn window_last_width() -> i32 = "blood_gioextra_window_last_width"
     fn window_last_height() -> i32 = "blood_gioextra_window_last_height"
+    fn instance_claim(name: std.ffi.CStr, iface: std.ffi.CStr, path: std.ffi.CStr, wake_tag: u32, open_path: std.ffi.CStr) -> i32 = "blood_gioextra_instance_claim"
+    fn take_instance_text(out: [u8]) -> i64 = "blood_gioextra_take_instance_text"
+    fn show_undo_toast(title: std.ffi.CStr, timeout_sec: u32, button_label: std.ffi.CStr, wake_tag: u32) -> i32 = "blood_gioextra_show_undo_toast"
+    fn take_toast_action() -> i32 = "blood_gioextra_take_toast_action"
+    fn confirm_dialog(heading: std.ffi.CStr, body: std.ffi.CStr, cancel_label: std.ffi.CStr, confirm_label: std.ffi.CStr, wake_tag: u32) -> i32 = "blood_gioextra_confirm_dialog"
+    fn take_confirm() -> i32 = "blood_gioextra_take_confirm"
+    fn install_row_clicks(wake_tag: u32) -> i32 = "blood_gioextra_install_row_clicks"
+    fn take_row_click(out: [u8]) -> i64 = "blood_gioextra_take_row_click"
+    fn set_window_title(title: std.ffi.CStr) -> i32 = "blood_gioextra_set_window_title"
+    fn present_window() -> i32 = "blood_gioextra_present_window"
 }
 
 priv fn to_cstr(s: str) -> std.ffi.CStr needs { std.mem.Arena } {
@@ -172,4 +182,67 @@ pub fn window_last_size() -> Option<(i32, i32)> needs { Sys } {
     let w = Sys.window_last_width()
     let h = Sys.window_last_height()
     if w > 0i32 && h > 0i32 { .Some((w, h)) } else { .None }
+}
+
+/// Claim the single-instance D-Bus name for this app. Returns 1 when this
+/// process is the primary (listening for future Open signals), 0 when the
+/// request was forwarded to a running primary window, or -1 when no bus /
+/// forwarding failed and a normal window should start.
+pub fn instance_claim(name: str, iface: str, path: str, wake_tag: u32, open_path: str) -> i32 needs { Sys } {
+    provide { std.mem.Arena } {
+        Sys.instance_claim(to_cstr(name), to_cstr(iface), to_cstr(path), wake_tag, to_cstr(open_path))
+    }
+}
+
+/// Take one forwarded launch path ("" means "present the existing window").
+pub fn take_instance_text() -> Option<str> needs { Sys } {
+    let buf: [u8] = [0u8; 8192u64]
+    let n = Sys.take_instance_text(buf)
+    if n < 0i64 { return .None }
+    if n == 0i64 { return .Some("") }
+    try { .Some(std.text.from_utf8_slice(buf[0u64..n.to_u64()])?) } catch { std.Malformed { .. } => .None }
+}
+
+/// Show an AdwToast carrying a button that activates the "undo-trash" window
+/// action; the shim wakes `wake_tag` when the button is pressed.
+pub fn show_undo_toast(title: str, timeout_sec: u32, button_label: str, wake_tag: u32) -> bool needs { Sys } {
+    provide { std.mem.Arena } {
+        Sys.show_undo_toast(to_cstr(title), timeout_sec, to_cstr(button_label), wake_tag) != 0i32
+    }
+}
+pub fn take_toast_action() -> bool needs { Sys } {
+    Sys.take_toast_action() != 0i32
+}
+
+/// Present a destructive confirmation dialog whose default action is Cancel.
+/// Returns true only if the user explicitly activates the confirm response.
+pub fn confirm_dialog(heading: str, body: str, cancel_label: str, confirm_label: str, wake_tag: u32) -> bool needs { Sys } {
+    provide { std.mem.Arena } {
+        Sys.confirm_dialog(to_cstr(heading), to_cstr(body), to_cstr(cancel_label), to_cstr(confirm_label), wake_tag) != 0i32
+    }
+}
+pub fn take_confirm() -> bool needs { Sys } {
+    Sys.take_confirm() != 0i32
+}
+
+/// Whole-row activation gesture: any left click on a widget carrying the
+/// `arbor-start-row` or `arbor-row` CSS class (outside a button) queues the
+/// row's path tooltip and wakes `wake_tag`.
+pub fn install_row_clicks(wake_tag: u32) -> bool needs { Sys } {
+    Sys.install_row_clicks(wake_tag) != 0i32
+}
+pub fn take_row_click() -> Option<str> needs { Sys } {
+    let buf: [u8] = [0u8; 8192u64]
+    let n = Sys.take_row_click(buf)
+    if n <= 0i64 { return .None }
+    try { .Some(std.text.from_utf8_slice(buf[0u64..n.to_u64()])?) } catch { std.Malformed { .. } => .None }
+}
+
+/// Keep the native window title in sync with the current view/location.
+pub fn set_window_title(title: str) -> bool needs { Sys } {
+    provide { std.mem.Arena } { Sys.set_window_title(to_cstr(title)) != 0i32 }
+}
+/// Present/raise the main window (forwarded no-argument launch).
+pub fn present_window() -> bool needs { Sys } {
+    Sys.present_window() != 0i32
 }

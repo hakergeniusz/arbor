@@ -397,6 +397,26 @@ test "point_in_rect_bounds" {
 }
 
 
+test "crumb_chain_starts_at_scan_root" {
+    let chain = crumb_chain("/tmp/arbor", "/tmp/arbor/docs/l1")
+    assert chain.len() == 3u64
+    assert chain[0u64] == "/tmp/arbor"
+    assert chain[1u64] == "/tmp/arbor/docs"
+    assert chain[2u64] == "/tmp/arbor/docs/l1"
+    let only_root = crumb_chain("/tmp/arbor", "/tmp/arbor")
+    assert only_root.len() == 1u64
+    assert only_root[0u64] == "/tmp/arbor"
+    let from_slash = crumb_chain("/", "/tmp/arbor")
+    assert from_slash.len() == 3u64
+    assert from_slash[0u64] == "/"
+    assert from_slash[1u64] == "/tmp"
+    assert from_slash[2u64] == "/tmp/arbor"
+    assert path_starts_with("/tmp/arbor", "/")
+    assert crumb_chain("/tmp/arbor", "/tmp/other").is_empty()
+    assert crumb_chain("", "/tmp").is_empty()
+}
+
+
 test "shortcut_search_matches_labels_and_accels" {
     assert shortcut_matches("", "Show Help", "F1")
     assert shortcut_matches("help", "Show Help", "F1")

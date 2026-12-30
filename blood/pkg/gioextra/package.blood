@@ -7,7 +7,7 @@ Package {
         linux: Link {
             c_sources: ["shim/blood_gioextra.c"]
             c_flags: ["-std=c23", "-O2", "-ffunction-sections", "-fdata-sections", "-fno-unwind-tables", "-fno-asynchronous-unwind-tables", "-Wall", "-Wextra", "-Werror"]
-            libs: ["gtk-4", "gio-2.0", "gobject-2.0", "glib-2.0"]
+            libs: ["adwaita-1", "gtk-4", "gio-2.0", "gobject-2.0", "glib-2.0"]
         }
     }
 }
