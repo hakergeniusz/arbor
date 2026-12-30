@@ -3,6 +3,8 @@
 #include <stddef.h>
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
+#include <stdio.h>
 
 typedef int gboolean;
 typedef char gchar;
@@ -520,6 +522,385 @@ static void on_chart_leave(void *controller, void *user_data) {
     if (g_chart_wake_tag != 0) (void)blood_gobj_idle_wake(g_chart_wake_tag, 0);
 }
 
+// ---- Chart text overlay (ring center total + treemap item labels) ----
+//
+// blood-gtk v0.4.0's canvas command buffer has no text primitive. The Blood
+// chart code packs label descriptors into a versioned byte buffer
+// (src/charttext.blood); this section keeps the latest buffer and installs a
+// one-shot draw-func wrapper on the "arbor-chart" GtkDrawingArea. The wrapper
+// replays the frozen v0.4.0 vector command buffer (same 52-byte ABI and same
+// Cairo calls as blood_gtk_shim.c) and then draws the labels in the identical
+// 360x360 design coordinate space.
+//
+// Ownership: blood-gtk stores its BloodCanvasBuf both as GObject qdata and as
+// the draw-func user_data with the same free. Replacing the draw func makes
+// GTK invoke the old destroy immediately, so we steal the qdata first, detach
+// the command array from the old struct, let the outgoing destroy free the
+// struct, and install our own qdata-owned buffer with a NULL draw destroy.
+
+#define ARBOR_TEXT_MAGIC 1095909972u
+#define ARBOR_TEXT_VERSION 1u
+#define ARBOR_TEXT_HEADER 16u
+#define ARBOR_TEXT_RECORD 48u
+#define ARBOR_TEXT_KIND_CENTER 0u
+#define ARBOR_TEXT_KIND_ITEM 1u
+#define ARBOR_TEXT_FLAG_ELLIPSIZE 0x100u
+
+typedef uint32_t ArborGQuark;
+
+typedef struct {
+    uint32_t kind;
+    uint32_t flags;
+    float x, y, w, h, p0, p1, p2, r, g, b, a;
+} ArborCanvasCmd;
+
+_Static_assert(sizeof(ArborCanvasCmd) == 52, "ArborCanvasCmd ABI must match blood-gtk CanvasCmd");
+
+typedef struct {
+    ArborCanvasCmd *cmds;
+    size_t len;
+    size_t cap;
+} ArborCanvasBuf;
+
+typedef struct {
+    double x_bearing;
+    double y_bearing;
+    double width;
+    double height;
+    double x_advance;
+    double y_advance;
+} ArborTextExtents;
+
+extern ArborGQuark g_quark_from_string(const char *string);
+extern void *g_object_get_qdata(void *object, ArborGQuark quark);
+extern void g_object_set_qdata_full(void *object, ArborGQuark quark, void *data,
+    void (*destroy)(void *data));
+extern void *g_object_steal_qdata(void *object, ArborGQuark quark);
+
+typedef void (*ArborChartDrawFunc)(void *area, void *cr, int width, int height, void *user_data);
+extern void gtk_drawing_area_set_draw_func(void *area, ArborChartDrawFunc draw_func,
+    void *user_data, void (*destroy)(void *data));
+
+extern void cairo_set_source_rgba(void *cr, double red, double green, double blue, double alpha);
+extern void cairo_paint(void *cr);
+extern void cairo_set_line_width(void *cr, double width);
+extern void cairo_set_line_cap(void *cr, int line_cap);
+extern void cairo_new_path(void *cr);
+extern void cairo_new_sub_path(void *cr);
+extern void cairo_move_to(void *cr, double x, double y);
+extern void cairo_line_to(void *cr, double x, double y);
+extern void cairo_arc(void *cr, double cx, double cy, double radius, double angle1, double angle2);
+extern void cairo_arc_negative(void *cr, double cx, double cy, double radius, double angle1, double angle2);
+extern void cairo_close_path(void *cr);
+extern void cairo_fill(void *cr);
+extern void cairo_stroke(void *cr);
+extern void cairo_select_font_face(void *cr, const char *family, int slant, int weight);
+extern void cairo_set_font_size(void *cr, double size);
+extern void cairo_text_extents(void *cr, const char *utf8, ArborTextExtents *extents);
+extern void cairo_show_text(void *cr, const char *utf8);
+
+static uint8_t *g_chart_text = NULL;
+static size_t g_chart_text_len = 0;
+static void *g_text_canvas = NULL;
+
+static ArborGQuark arbor_canvas_quark(void) {
+    static ArborGQuark quark = 0;
+    if (quark == 0) quark = g_quark_from_string("blood_canvas_buf");
+    return quark;
+}
+
+static void arbor_canvas_buf_free(void *p) {
+    ArborCanvasBuf *buf = (ArborCanvasBuf *)p;
+    if (!buf) return;
+    free(buf->cmds);
+    free(buf);
+}
+
+static uint32_t arbor_rd_u32(const uint8_t *p) {
+    uint32_t v;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+static float arbor_rd_f32(const uint8_t *p) {
+    float v;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+static void arbor_round_rect(void *cr, double x, double y, double w, double h, double rad) {
+    if (w <= 0.0 || h <= 0.0) return;
+    double max_r = (w < h ? w : h) * 0.5;
+    if (rad > max_r) rad = max_r;
+    if (rad <= 0.0) {
+        cairo_new_path(cr);
+        cairo_move_to(cr, x, y);
+        cairo_line_to(cr, x + w, y);
+        cairo_line_to(cr, x + w, y + h);
+        cairo_line_to(cr, x, y + h);
+        cairo_close_path(cr);
+        return;
+    }
+    const double half_pi = 1.5707963267948966;
+    const double pi = 3.1415926535897932;
+    cairo_new_sub_path(cr);
+    cairo_arc(cr, x + w - rad, y + rad, rad, -half_pi, 0.0);
+    cairo_arc(cr, x + w - rad, y + h - rad, rad, 0.0, half_pi);
+    cairo_arc(cr, x + rad, y + h - rad, rad, half_pi, pi);
+    cairo_arc(cr, x + rad, y + rad, rad, pi, pi + half_pi);
+    cairo_close_path(cr);
+}
+
+// Mirrors on_blood_canvas_draw in blood_gtk_shim.c v0.4.0 (kinds 0..4).
+static void arbor_replay_cmds(void *cr, const ArborCanvasCmd *cmds, size_t count) {
+    const double two_pi = 6.2831853071795865;
+    for (size_t i = 0; i < count; i++) {
+        const ArborCanvasCmd *c = &cmds[i];
+        cairo_set_source_rgba(cr, (double)c->r, (double)c->g, (double)c->b, (double)c->a);
+        if (c->kind == 0u) {
+            cairo_paint(cr);
+        } else if (c->kind == 1u) {
+            arbor_round_rect(cr, (double)c->x, (double)c->y, (double)c->w, (double)c->h, (double)c->p0);
+            if ((c->flags & 1u) != 0u) {
+                cairo_fill(cr);
+            } else {
+                cairo_set_line_width(cr, (double)(c->p1 > 0.0f ? c->p1 : 1.5f));
+                cairo_stroke(cr);
+            }
+        } else if (c->kind == 2u) {
+            cairo_new_sub_path(cr);
+            cairo_arc(cr, (double)c->x, (double)c->y, (double)c->w, 0.0, two_pi);
+            if ((c->flags & 1u) != 0u) {
+                cairo_fill(cr);
+            } else {
+                cairo_set_line_width(cr, (double)(c->p0 > 0.0f ? c->p0 : 1.5f));
+                cairo_stroke(cr);
+            }
+        } else if (c->kind == 3u) {
+            cairo_set_line_cap(cr, 1);
+            cairo_set_line_width(cr, (double)(c->p0 > 0.0f ? c->p0 : 2.0f));
+            cairo_move_to(cr, (double)c->x, (double)c->y);
+            cairo_line_to(cr, (double)c->w, (double)c->h);
+            cairo_stroke(cr);
+        } else if (c->kind == 4u) {
+            cairo_set_line_cap(cr, 1);
+            cairo_set_line_width(cr, (double)(c->p2 > 0.0f ? c->p2 : 6.0f));
+            cairo_new_sub_path(cr);
+            cairo_arc(cr, (double)c->x, (double)c->y, (double)c->w, (double)c->p0, (double)c->p1);
+            cairo_stroke(cr);
+        }
+    }
+}
+
+static size_t arbor_utf8_chars(const char *s) {
+    size_t n = 0;
+    const unsigned char *p = (const unsigned char *)s;
+    while (*p) {
+        if ((*p & 0xC0u) != 0x80u) n++;
+        p++;
+    }
+    return n;
+}
+
+// Copy the first `keep` whole UTF-8 characters into out (NUL-terminated).
+static void arbor_utf8_prefix(const char *s, size_t keep, char *out, size_t cap) {
+    size_t used = 0;
+    size_t chars = 0;
+    const unsigned char *p = (const unsigned char *)s;
+    while (*p && chars < keep) {
+        unsigned char c = *p;
+        size_t step = 1;
+        if (c < 0x80u) step = 1;
+        else if ((c >> 5) == 0x6u) step = 2;
+        else if ((c >> 4) == 0xEu) step = 3;
+        else if ((c >> 3) == 0x1Eu) step = 4;
+        if (used + step + 1 > cap) break;
+        for (size_t k = 0; k < step && p[k]; k++) out[used++] = (char)p[k];
+        p += step;
+        chars++;
+    }
+    out[used] = '\0';
+}
+
+// Ellipsize `text` to `max_w` Cairo units using the currently selected font.
+// Writes the result into out; returns 0 when even the ellipsis does not fit.
+static int arbor_ellipsize(void *cr, const char *text, double max_w, char *out, size_t cap) {
+    if (!text || !out || cap < 4) return 0;
+    size_t total = arbor_utf8_chars(text);
+    for (size_t keep = total; keep >= 1; keep--) {
+        char prefix[280];
+        arbor_utf8_prefix(text, keep, prefix, sizeof(prefix));
+        size_t plen = strlen(prefix);
+        if (plen + 4 > cap) continue;
+        memcpy(out, prefix, plen);
+        memcpy(out + plen, "\xE2\x80\xA6", 4); // U+2026 + NUL
+        ArborTextExtents ext;
+        cairo_text_extents(cr, out, &ext);
+        if (ext.width <= max_w) return 1;
+        if (keep == 1) break;
+    }
+    if (cap >= 4) {
+        memcpy(out, "\xE2\x80\xA6", 4);
+        ArborTextExtents ext;
+        cairo_text_extents(cr, out, &ext);
+        return ext.width <= max_w ? 1 : 0;
+    }
+    return 0;
+}
+
+static void arbor_draw_texts(void *cr) {
+    if (!g_chart_text || g_chart_text_len < ARBOR_TEXT_HEADER) return;
+    uint32_t count = arbor_rd_u32(g_chart_text + 8);
+    size_t table = ARBOR_TEXT_HEADER + (size_t)count * ARBOR_TEXT_RECORD;
+    if (count > 4096u || table > g_chart_text_len) return;
+
+    FILE *dump = NULL;
+    const char *dump_path = getenv("ARBOR_CHART_TEXT_DUMP");
+    if (dump_path && dump_path[0]) dump = fopen(dump_path, "w");
+    if (dump) fprintf(dump, "count=%u\n", count);
+
+    for (uint32_t i = 0; i < count; i++) {
+        const uint8_t *rec = g_chart_text + ARBOR_TEXT_HEADER + (size_t)i * ARBOR_TEXT_RECORD;
+        float fx = arbor_rd_f32(rec + 0);
+        float fy = arbor_rd_f32(rec + 4);
+        float fw = arbor_rd_f32(rec + 8);
+        float fh = arbor_rd_f32(rec + 12);
+        float ffont = arbor_rd_f32(rec + 16);
+        float fr = arbor_rd_f32(rec + 20);
+        float fg = arbor_rd_f32(rec + 24);
+        float fb = arbor_rd_f32(rec + 28);
+        float fa = arbor_rd_f32(rec + 32);
+        uint32_t text_off = arbor_rd_u32(rec + 36);
+        uint32_t text_len = arbor_rd_u32(rec + 40);
+        uint32_t style = arbor_rd_u32(rec + 44);
+        if ((size_t)text_off + text_len > g_chart_text_len || text_len == 0u || text_len > 255u) continue;
+
+        char text[260];
+        memcpy(text, g_chart_text + text_off, text_len);
+        text[text_len] = '\0';
+
+        double x = (double)fx, y = (double)fy, w = (double)fw, h = (double)fh;
+        cairo_set_source_rgba(cr, (double)fr, (double)fg, (double)fb, (double)fa);
+
+        if ((style & 0xFFu) == ARBOR_TEXT_KIND_CENTER) {
+            double size = ffont > 0.0f ? (double)ffont : 14.0;
+            const char *draw = text;
+            char ell[320];
+            ArborTextExtents ext;
+            for (;;) {
+                cairo_select_font_face(cr, "Inter", 0, 0);
+                cairo_set_font_size(cr, size);
+                cairo_text_extents(cr, draw, &ext);
+                if (ext.width <= w - 8.0 && ext.height <= h - 4.0) break;
+                if (size <= 9.0) {
+                    if (arbor_ellipsize(cr, text, w - 8.0, ell, sizeof(ell))) {
+                        draw = ell;
+                        cairo_text_extents(cr, draw, &ext);
+                    }
+                    break;
+                }
+                size -= 0.5;
+            }
+            cairo_move_to(cr, x + (w - ext.width) / 2.0, y + (h + ext.height) / 2.0);
+            cairo_show_text(cr, draw);
+            if (dump) fprintf(dump, "center box=%.1f,%.1f %.1fx%.1f size=%.1f ink=%.2f,%.2f,%.2f text=%s\n",
+                x, y, w, h, size, (double)fr, (double)fg, (double)fb, draw);
+        } else {
+            double max_w = w - 10.0;
+            if (max_w < 16.0) continue;
+            double size = ffont > 0.0f ? (double)ffont : 12.0;
+            // Treemap labels use the context default sans, matching the
+            // reference; only the ring center asks for Inter.
+            cairo_set_font_size(cr, size);
+            ArborTextExtents ext;
+            cairo_text_extents(cr, text, &ext);
+            const char *draw = text;
+            char ell[320];
+            if (ext.width > max_w) {
+                if ((style & ARBOR_TEXT_FLAG_ELLIPSIZE) == 0u) continue;
+                if (!arbor_ellipsize(cr, text, max_w, ell, sizeof(ell))) continue;
+                draw = ell;
+                cairo_text_extents(cr, draw, &ext);
+            }
+            cairo_move_to(cr, x + (w - ext.width) / 2.0, y + (h + ext.height) / 2.0);
+            cairo_show_text(cr, draw);
+            if (dump) fprintf(dump, "item rect=%.1f,%.1f %.1fx%.1f ink=%.2f,%.2f,%.2f text=%s\n",
+                x, y, w, h, (double)fr, (double)fg, (double)fb, draw);
+        }
+    }
+    if (dump) fclose(dump);
+}
+
+static void arbor_chart_draw(void *area, void *cr, int width, int height, void *user_data) {
+    (void)width;
+    (void)height;
+    (void)user_data;
+    ArborCanvasBuf *buf = (ArborCanvasBuf *)g_object_get_qdata(area, arbor_canvas_quark());
+    if (buf && buf->cmds && buf->len > 0) arbor_replay_cmds(cr, buf->cmds, buf->len);
+    arbor_draw_texts(cr);
+}
+
+static void on_text_canvas_destroy(void *widget, void *user_data) {
+    (void)widget;
+    (void)user_data;
+    g_text_canvas = NULL;
+}
+
+static void chart_text_ensure(void *chart) {
+    if (!chart || chart == g_text_canvas) return;
+    ArborGQuark quark = arbor_canvas_quark();
+    ArborCanvasBuf *mine = (ArborCanvasBuf *)calloc(1, sizeof(ArborCanvasBuf));
+    if (!mine) return;
+    ArborCanvasBuf *old = (ArborCanvasBuf *)g_object_steal_qdata(chart, quark);
+    if (!old) {
+        free(mine);
+        return; // blood-gtk canvas qdata not ready; the 250 ms timer retries
+    }
+    ArborCanvasCmd *saved_cmds = old->cmds;
+    size_t saved_len = old->len;
+    size_t saved_cap = old->cap;
+    // The outgoing draw closure owns `old` and frees the struct during
+    // set_draw_func; detach the command array so it survives the swap.
+    old->cmds = NULL;
+    mine->cmds = saved_cmds;
+    mine->len = saved_len;
+    mine->cap = saved_cap;
+    gtk_drawing_area_set_draw_func(chart, arbor_chart_draw, NULL, NULL);
+    g_object_set_qdata_full(chart, quark, mine, arbor_canvas_buf_free);
+    g_text_canvas = chart;
+    g_signal_connect_data(chart, "destroy", (void (*)(void))on_text_canvas_destroy, NULL, NULL, 0);
+    if (getenv("ARBOR_CHART_DEBUG")) {
+        fprintf(stderr, "arbor chart-text: hooked canvas %p commands=%zu labels=%zu\n",
+            chart, saved_len, g_chart_text_len);
+    }
+}
+
+int32_t blood_gioextra_set_chart_text(const uint8_t *data, size_t len) {
+    if (!data || len == 0) {
+        free(g_chart_text);
+        g_chart_text = NULL;
+        g_chart_text_len = 0;
+        return 1;
+    }
+    if (len < ARBOR_TEXT_HEADER) return 0;
+    uint32_t magic = arbor_rd_u32(data);
+    uint32_t version = arbor_rd_u32(data + 4);
+    uint32_t count = arbor_rd_u32(data + 8);
+    if (magic != ARBOR_TEXT_MAGIC || version != ARBOR_TEXT_VERSION) return 0;
+    size_t need = ARBOR_TEXT_HEADER + (size_t)count * ARBOR_TEXT_RECORD;
+    if (count > 4096u || need > len) return 0;
+    uint8_t *copy = (uint8_t *)malloc(len);
+    if (!copy) return 0;
+    memcpy(copy, data, len);
+    free(g_chart_text);
+    g_chart_text = copy;
+    g_chart_text_len = len;
+    // Do not touch g_chart_widget here: it can briefly point at a canvas the
+    // reconciler just destroyed. The 250 ms chart timer re-finds the live
+    // widget and calls chart_text_ensure() with a valid pointer.
+    return 1;
+}
+
 static int ensure_chart_gesture_cb(void *data) {
     (void)data;
     if (!g_main_window) return 1;
@@ -528,6 +909,8 @@ static int ensure_chart_gesture_cb(void *data) {
         g_chart_widget = NULL;
         return 1;
     }
+    // Idempotent: installs the Cairo text wrapper once per canvas widget.
+    chart_text_ensure(chart);
     if (chart == g_chart_widget) return 1;
     g_chart_widget = chart;
     GtkGesture *gesture = gtk_gesture_click_new();

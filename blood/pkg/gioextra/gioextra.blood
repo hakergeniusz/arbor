@@ -34,6 +34,10 @@ pub extern service Sys {
     fn install_chart_gestures(wake_tag: u32) -> i32 = "blood_gioextra_install_chart_gestures"
     fn take_chart_click(mut x: f64, mut y: f64, mut w: i32, mut h: i32, mut n: i32) -> i32 = "blood_gioextra_take_chart_click"
     fn take_chart_hover(mut x: f64, mut y: f64, mut w: i32, mut h: i32, mut active: i32) -> i32 = "blood_gioextra_take_chart_hover"
+    /// Replace the chart text overlay buffer (versioned packed labels, see
+    /// src/charttext.blood). The C side copies the bytes; pass an empty slice
+    /// to clear. Returns 1 when the buffer was accepted.
+    fn set_chart_text(data: [u8]) -> i32 = "blood_gioextra_set_chart_text"
     fn take_row_action(out: [u8]) -> i64 = "blood_gioextra_take_row_action"
     fn window_last_width() -> i32 = "blood_gioextra_window_last_width"
     fn window_last_height() -> i32 = "blood_gioextra_window_last_height"
@@ -181,6 +185,12 @@ pub fn take_chart_hover() -> Option<(f64, f64, i32, i32, bool)> needs { Sys } {
     if Sys.take_chart_hover(mut x, mut y, mut w, mut h, mut active) == 0i32 { return .None }
     let _ = active
     .Some((x, y, w, h, active != 0i32))
+}
+
+/// Publish the packed chart text overlay buffer (see src/charttext.blood).
+/// The shim copies the bytes; an empty slice clears the overlay.
+pub fn set_chart_text(data: [u8]) -> bool needs { Sys } {
+    Sys.set_chart_text(data) == 1i32
 }
 
 /// Take the queued context-menu choice as "action\npath" (one shot).
