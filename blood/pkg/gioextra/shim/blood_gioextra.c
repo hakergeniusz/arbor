@@ -137,6 +137,62 @@ extern void adw_alert_dialog_set_default_response(void *dialog, const char *id);
 extern void adw_alert_dialog_set_close_response(void *dialog, const char *id);
 extern void adw_dialog_present(void *dialog, void *parent);
 
+// ---- Native About / Preferences / Shortcuts dialogs + folder chooser ----
+extern void *gtk_window_new(void);
+extern void gtk_widget_set_valign(void *widget, int align);
+extern void gtk_window_set_child(void *window, void *child);
+extern void gtk_window_set_modal(void *window, int modal);
+extern void gtk_window_set_transient_for(void *window, void *parent);
+extern void gtk_window_set_default_size(void *window, int width, int height);
+extern void gtk_window_close(void *window);
+extern void gtk_window_destroy(void *window);
+extern void gtk_widget_set_vexpand(void *widget, int expand);
+extern void gtk_widget_set_tooltip_text(void *widget, const char *text);
+extern void *gtk_separator_new(int orientation);
+extern void *gtk_check_button_new_with_label(const char *label);
+extern int gtk_check_button_get_active(void *check);
+extern void gtk_check_button_set_active(void *check, int active);
+extern void *gtk_file_chooser_widget_new(int action);
+extern void *gtk_file_chooser_get_file(void *chooser);
+extern char *g_file_get_path(void *file);
+extern int g_file_query_file_type(void *file, int flags, void *cancellable);
+extern void *gtk_event_controller_key_new(void);
+extern void *gtk_button_new_from_icon_name(const char *icon_name);
+extern void adw_dialog_set_title(void *dialog, const char *title);
+extern void *adw_about_dialog_new(void);
+extern void adw_about_dialog_set_application_name(void *dialog, const char *name);
+extern void adw_about_dialog_set_application_icon(void *dialog, const char *icon);
+extern void adw_about_dialog_set_version(void *dialog, const char *version);
+extern void adw_about_dialog_set_comments(void *dialog, const char *comments);
+extern void adw_about_dialog_set_developer_name(void *dialog, const char *name);
+extern void adw_about_dialog_set_website(void *dialog, const char *website);
+extern void adw_about_dialog_set_issue_url(void *dialog, const char *issue_url);
+extern void adw_about_dialog_add_link(void *dialog, const char *title, const char *url);
+extern void adw_about_dialog_add_credit_section(void *dialog, const char *name, const char **people);
+extern void *adw_shortcuts_dialog_new(void);
+extern void adw_shortcuts_dialog_add(void *dialog, void *section);
+extern void *adw_shortcuts_section_new(const char *title);
+extern void adw_shortcuts_section_add(void *section, void *item);
+extern void *adw_shortcuts_item_new(const char *title, const char *accelerator);
+extern void *adw_preferences_dialog_new(void);
+extern void adw_preferences_dialog_add(void *dialog, void *page);
+extern void adw_preferences_dialog_set_search_enabled(void *dialog, int enabled);
+extern void *adw_preferences_page_new(void);
+extern void adw_preferences_page_add(void *page, void *group);
+extern void *adw_preferences_group_new(void);
+extern void adw_preferences_group_set_title(void *group, const char *title);
+extern void adw_preferences_group_set_description(void *group, const char *description);
+extern void adw_preferences_group_add(void *group, void *child);
+extern void adw_preferences_group_remove(void *group, void *child);
+extern void *adw_switch_row_new(void);
+extern int adw_switch_row_get_active(void *row);
+extern void adw_switch_row_set_active(void *row, int active);
+extern void adw_preferences_row_set_title(void *row, const char *title);
+extern void *adw_action_row_new(void);
+extern void adw_action_row_set_subtitle(void *row, const char *subtitle);
+extern const char *adw_action_row_get_subtitle(void *row);
+extern void adw_action_row_add_suffix(void *row, void *widget);
+
 uint64_t blood_gioextra_settings_new(const char *schema_id) {
     return (uint64_t)(uintptr_t)g_settings_new(schema_id);
 }
@@ -1278,4 +1334,501 @@ int32_t blood_gioextra_watch_directory(const char *path, uint32_t wake_tag) {
 int32_t blood_gioextra_watch_cancel(void) {
     dir_monitor_clear();
     return 1;
+}
+// ====================================================================// Native Preferences / About / Keyboard Shortcuts dialogs and the folder
+// chooser with the "Recursively analyze mount points" checkbox.
+//
+// The declarative adw.app host owns the main window only; these secondary
+// surfaces are built imperatively here (same pattern as the confirm dialog).
+// Every GTK callback runs on the GTK main thread, which is the same thread
+// Blood's event loop polls from, so the event queues need no locking. Events
+// are enqueued and the matching Blood wake tag is pinged; Blood drains them
+// with the *_take helpers.
+// ====================================================================
+#define ARBOR_PREF_EV_CAP 64u
+#define ARBOR_DIALOG_PATH_CAP 4096u
+
+enum {
+    PREF_EV_CHART = 1,
+    PREF_EV_CACHE = 2,
+    PREF_EV_RECURSIVE = 3,
+    PREF_EV_IGNORE_ADD = 4,
+    PREF_EV_IGNORE_REMOVE = 5
+};
+
+// GtkFileChooserAction / GFileType / GtkAlign / GtkOrientation / keyvals used
+// below are stable integer constants from the GTK headers.
+enum {
+    ARBOR_ORIENTATION_HORIZONTAL = 0,
+    ARBOR_ORIENTATION_VERTICAL = 1,
+    ARBOR_ALIGN_CENTER = 3,
+    ARBOR_FILE_CHOOSER_SELECT_FOLDER = 2,
+    ARBOR_FILE_TYPE_DIRECTORY = 2,
+    ARBOR_KEY_ESCAPE = 0xff1b
+};
+
+typedef struct {
+    int kind;
+    int value;
+    char path[ARBOR_DIALOG_PATH_CAP];
+} ArborPrefEvent;
+
+static ArborPrefEvent g_pref_ev[ARBOR_PREF_EV_CAP];
+static unsigned g_pref_head = 0;
+static unsigned g_pref_tail = 0;
+static uint32_t g_pref_wake_tag = 0;
+static void *g_prefs_dialog = NULL;
+static void *g_ignore_group = NULL;
+
+static void *g_about_dialog = NULL;
+static void *g_shortcuts_dialog = NULL;
+
+static void *g_folder_win = NULL;
+static void *g_folder_chooser = NULL;
+static void *g_folder_check = NULL;
+static uint32_t g_folder_wake_tag = 0;
+static int g_folder_purpose = 0; // 0 = scan folder, 1 = ignore location
+static int g_folder_status = 0;  // 1 = chosen directory, 2 = invalid path
+static int g_folder_recursive = 0;
+static char g_folder_path[ARBOR_DIALOG_PATH_CAP];
+
+static void pref_event_push(int kind, int value, const char *path) {
+    unsigned next = (g_pref_tail + 1u) % ARBOR_PREF_EV_CAP;
+    if (next == g_pref_head) return; // queue full: drop the newest event
+    g_pref_ev[g_pref_tail].kind = kind;
+    g_pref_ev[g_pref_tail].value = value;
+    copy_cstr(g_pref_ev[g_pref_tail].path, ARBOR_DIALOG_PATH_CAP, path);
+    g_pref_tail = next;
+}
+
+static void pref_wake(void) {
+    if (g_pref_wake_tag != 0) (void)blood_gobj_idle_wake(g_pref_wake_tag, 0);
+}
+
+static void on_pref_switch_notify(void *row, void *pspec, void *user_data) {
+    (void)pspec;
+    int kind = (int)(intptr_t)user_data;
+    int active = adw_switch_row_get_active(row) ? 1 : 0;
+    pref_event_push(kind, active, NULL);
+    pref_wake();
+}
+
+static void on_ignore_remove_clicked(void *button, void *user_data) {
+    (void)button;
+    void *row = user_data;
+    if (!row) return;
+    // Copy the path before removing the row: removal destroys the row and its
+    // subtitle string.
+    char path_copy[ARBOR_DIALOG_PATH_CAP];
+    copy_cstr(path_copy, sizeof(path_copy), adw_action_row_get_subtitle(row));
+    if (g_ignore_group) adw_preferences_group_remove(g_ignore_group, row);
+    pref_event_push(PREF_EV_IGNORE_REMOVE, 0, path_copy);
+    pref_wake();
+}
+
+static void ignore_row_add(const char *path) {
+    if (!g_ignore_group || !path || path[0] == '\0') return;
+    void *row = adw_action_row_new();
+    if (!row) return;
+    const char *base = strrchr(path, '/');
+    base = (base && base[1] != '\0') ? base + 1 : path;
+    adw_preferences_row_set_title(row, base);
+    adw_action_row_set_subtitle(row, path);
+    void *remove = gtk_button_new_from_icon_name("user-trash-symbolic");
+    if (remove) {
+        gtk_widget_add_css_class(remove, "flat");
+        gtk_widget_set_tooltip_text(remove, "Remove");
+        gtk_widget_set_valign(remove, ARBOR_ALIGN_CENTER);
+        g_signal_connect_data(remove, "clicked", (void (*)(void))on_ignore_remove_clicked,
+            row, NULL, 0);
+        adw_action_row_add_suffix(row, remove);
+    }
+    adw_preferences_group_add(g_ignore_group, row);
+}
+
+static void on_prefs_closed(void *dialog, void *user_data) {
+    (void)dialog;
+    (void)user_data;
+    g_prefs_dialog = NULL;
+    g_ignore_group = NULL;
+}
+
+static void on_about_closed(void *dialog, void *user_data) {
+    (void)dialog;
+    (void)user_data;
+    g_about_dialog = NULL;
+}
+
+static void on_shortcuts_closed(void *dialog, void *user_data) {
+    (void)dialog;
+    (void)user_data;
+    g_shortcuts_dialog = NULL;
+}
+
+// ---- Folder chooser -------------------------------------------------------
+
+static void chooser_clear_globals(void) {
+    g_folder_win = NULL;
+    g_folder_chooser = NULL;
+    g_folder_check = NULL;
+}
+
+static void chooser_destroy(void) {
+    void *win = g_folder_win;
+    chooser_clear_globals();
+    if (win) gtk_window_destroy(win);
+}
+
+static int chooser_on_close_request(void *win, void *user_data) {
+    (void)win;
+    (void)user_data;
+    // Close button / Escape dismissal is a cancellation: no outcome is delivered.
+    chooser_clear_globals();
+    return 0; // allow the window to close
+}
+
+static void chooser_on_destroy(void *win, void *user_data) {
+    (void)user_data;
+    if (win == g_folder_win) chooser_clear_globals();
+}
+
+static void chooser_on_cancel(void *button, void *user_data) {
+    (void)button;
+    (void)user_data;
+    if (g_folder_win) gtk_window_close(g_folder_win);
+}
+
+static void chooser_on_open(void *button, void *user_data) {
+    (void)button;
+    (void)user_data;
+    void *chooser = g_folder_chooser;
+    void *file = chooser ? gtk_file_chooser_get_file(chooser) : NULL;
+    char *path = file ? g_file_get_path(file) : NULL;
+    int recursive = g_folder_check && gtk_check_button_get_active(g_folder_check) ? 1 : 0;
+    if (path && path[0] != '\0') {
+        int file_type = g_file_query_file_type(file, 0, NULL);
+        g_folder_status = (file_type == ARBOR_FILE_TYPE_DIRECTORY) ? 1 : 2;
+        g_folder_recursive = recursive;
+        copy_cstr(g_folder_path, sizeof(g_folder_path), path);
+        if (g_folder_wake_tag != 0) (void)blood_gobj_idle_wake(g_folder_wake_tag, 0);
+    }
+    if (path) g_free(path);
+    if (file) g_object_unref(file);
+    chooser_destroy();
+}
+
+static int chooser_on_key_pressed(void *controller, unsigned int keyval, unsigned int keycode,
+    unsigned int state, void *user_data) {
+    (void)controller;
+    (void)keycode;
+    (void)state;
+    (void)user_data;
+    // The location entry consumes the first Escape (closes the entry); this
+    // bubble-phase handler only sees it when the entry did not claim it.
+    if (keyval == ARBOR_KEY_ESCAPE && g_folder_win) {
+        gtk_window_close(g_folder_win);
+        return 1;
+    }
+    return 0;
+}
+
+static void chooser_open(const char *title, int recursive, int purpose, uint32_t wake_tag) {
+    if (g_folder_win) {
+        gtk_window_present(g_folder_win);
+        return;
+    }
+    void *parent = find_main_window();
+    g_folder_wake_tag = wake_tag;
+    g_folder_purpose = purpose;
+    g_folder_status = 0;
+    g_folder_recursive = recursive ? 1 : 0;
+    g_folder_path[0] = '\0';
+
+    void *win = gtk_window_new();
+    if (!win) return;
+    g_folder_win = win;
+    gtk_window_set_title(win, title ? title : "Select Folder");
+    gtk_window_set_modal(win, 1);
+    gtk_window_set_default_size(win, 900, 600);
+    if (parent) gtk_window_set_transient_for(win, parent);
+
+    void *content = gtk_box_new(ARBOR_ORIENTATION_VERTICAL, 0);
+    gtk_window_set_child(win, content);
+
+    // GtkFileChooserWidget is deprecated in favour of GtkFileDialog, but only
+    // the embedded widget permits the required mount-points checkbox.
+    void *chooser = gtk_file_chooser_widget_new(ARBOR_FILE_CHOOSER_SELECT_FOLDER);
+    g_folder_chooser = chooser;
+    gtk_widget_set_vexpand(chooser, 1);
+    gtk_box_append(content, chooser);
+
+    gtk_box_append(content, gtk_separator_new(ARBOR_ORIENTATION_HORIZONTAL));
+
+    void *bottom = gtk_box_new(ARBOR_ORIENTATION_HORIZONTAL, 8);
+    gtk_widget_set_margin_top(bottom, 12);
+    gtk_widget_set_margin_bottom(bottom, 12);
+    gtk_widget_set_margin_start(bottom, 12);
+    gtk_widget_set_margin_end(bottom, 12);
+    gtk_box_append(content, bottom);
+
+    void *check = gtk_check_button_new_with_label("Recursively analyze mount points");
+    g_folder_check = check;
+    gtk_check_button_set_active(check, recursive ? 1 : 0);
+    gtk_widget_set_valign(check, ARBOR_ALIGN_CENTER);
+    gtk_box_append(bottom, check);
+
+    void *spacer = gtk_box_new(ARBOR_ORIENTATION_HORIZONTAL, 0);
+    gtk_widget_set_hexpand(spacer, 1);
+    gtk_box_append(bottom, spacer);
+
+    void *cancel = gtk_button_new_with_label("Cancel");
+    gtk_widget_set_valign(cancel, ARBOR_ALIGN_CENTER);
+    g_signal_connect_data(cancel, "clicked", (void (*)(void))chooser_on_cancel, NULL, NULL, 0);
+    gtk_box_append(bottom, cancel);
+
+    void *open = gtk_button_new_with_label("Open");
+    gtk_widget_add_css_class(open, "suggested-action");
+    gtk_widget_set_valign(open, ARBOR_ALIGN_CENTER);
+    g_signal_connect_data(open, "clicked", (void (*)(void))chooser_on_open, NULL, NULL, 0);
+    gtk_box_append(bottom, open);
+
+    g_signal_connect_data(win, "close-request", (void (*)(void))chooser_on_close_request,
+        NULL, NULL, 0);
+    g_signal_connect_data(win, "destroy", (void (*)(void))chooser_on_destroy, NULL, NULL, 0);
+
+    void *keys = gtk_event_controller_key_new();
+    if (keys) {
+        gtk_event_controller_set_propagation_phase(keys, 2); // GTK_PHASE_BUBBLE
+        g_signal_connect_data(keys, "key-pressed", (void (*)(void))chooser_on_key_pressed,
+            NULL, NULL, 0);
+        gtk_widget_add_controller(win, keys);
+    }
+
+    gtk_window_present(win);
+}
+
+// ---- Public FFI: folder chooser ------------------------------------------
+
+int32_t blood_gioextra_choose_folder(const char *title, int32_t recursive, int32_t purpose,
+    uint32_t wake_tag) {
+    chooser_open(title, recursive ? 1 : 0, purpose, wake_tag);
+    return g_folder_win ? 1 : 0;
+}
+
+// Returns the selected path length, -1 when no result is pending. The scalar
+// out-params carry purpose/status/checkbox state. One-shot: clears the result.
+int64_t blood_gioextra_folder_take(int32_t *purpose, int32_t *status, int32_t *recursive,
+    uint8_t *out, size_t cap) {
+    if (g_folder_status == 0) return -1;
+    if (purpose) *purpose = g_folder_purpose;
+    if (status) *status = g_folder_status;
+    if (recursive) *recursive = g_folder_recursive;
+    size_t n = strlen(g_folder_path);
+    if (out && cap) {
+        size_t copy_n = n < cap ? n : cap - 1u;
+        memcpy(out, g_folder_path, copy_n);
+        out[copy_n] = 0;
+    }
+    int64_t result_len = (int64_t)n;
+    g_folder_status = 0;
+    g_folder_path[0] = '\0';
+    return result_len;
+}
+
+// ---- Public FFI: preferences ---------------------------------------------
+
+int32_t blood_gioextra_present_preferences(int32_t show_chart, int32_t cache_scans,
+    int32_t recursive, uint32_t prefs_wake, uint32_t folder_wake) {
+    void *win = find_main_window();
+    if (!win) return 0;
+    g_pref_wake_tag = prefs_wake;
+    g_folder_wake_tag = folder_wake;
+    if (g_prefs_dialog) {
+        adw_dialog_present(g_prefs_dialog, win);
+        return 1;
+    }
+
+    void *dlg = adw_preferences_dialog_new();
+    if (!dlg) return 0;
+    g_prefs_dialog = dlg;
+    adw_dialog_set_title(dlg, "Preferences");
+    adw_preferences_dialog_set_search_enabled(dlg, 0);
+    g_signal_connect_data(dlg, "closed", (void (*)(void))on_prefs_closed, NULL, NULL, 0);
+
+    void *page = adw_preferences_page_new();
+    adw_preferences_dialog_add(dlg, page);
+
+    void *chart_group = adw_preferences_group_new();
+    adw_preferences_group_set_title(chart_group, "Chart");
+    void *show_chart_row = adw_switch_row_new();
+    adw_preferences_row_set_title(show_chart_row, "Show chart");
+    adw_action_row_set_subtitle(show_chart_row,
+        "Display the rings and treemap pane beside the item list");
+    adw_switch_row_set_active(show_chart_row, show_chart ? 1 : 0);
+    g_signal_connect_data(show_chart_row, "notify::active",
+        (void (*)(void))on_pref_switch_notify, (void *)(intptr_t)PREF_EV_CHART, NULL, 0);
+    adw_preferences_group_add(chart_group, show_chart_row);
+    adw_preferences_page_add(page, chart_group);
+
+    void *scan_group = adw_preferences_group_new();
+    adw_preferences_group_set_title(scan_group, "Scanning");
+
+    void *cache_row = adw_switch_row_new();
+    adw_preferences_row_set_title(cache_row, "Cache scan results");
+    adw_action_row_set_subtitle(cache_row,
+        "Re-open recent folders instantly; Refresh re-scans without using the cache");
+    adw_switch_row_set_active(cache_row, cache_scans ? 1 : 0);
+    g_signal_connect_data(cache_row, "notify::active",
+        (void (*)(void))on_pref_switch_notify, (void *)(intptr_t)PREF_EV_CACHE, NULL, 0);
+    adw_preferences_group_add(scan_group, cache_row);
+
+    void *recursive_row = adw_switch_row_new();
+    adw_preferences_row_set_title(recursive_row, "Recursively analyze mount points");
+    adw_action_row_set_subtitle(recursive_row, "Cross filesystem boundaries while scanning");
+    adw_switch_row_set_active(recursive_row, recursive ? 1 : 0);
+    g_signal_connect_data(recursive_row, "notify::active",
+        (void (*)(void))on_pref_switch_notify, (void *)(intptr_t)PREF_EV_RECURSIVE, NULL, 0);
+    adw_preferences_group_add(scan_group, recursive_row);
+
+    adw_preferences_page_add(page, scan_group);
+
+    void *ignore_group = adw_preferences_group_new();
+    adw_preferences_group_set_title(ignore_group, "Locations to Ignore");
+    adw_preferences_group_set_description(ignore_group, "Ignored locations are excluded from scans.");
+    g_ignore_group = ignore_group;
+    adw_preferences_page_add(page, ignore_group);
+
+    adw_dialog_present(dlg, win);
+    return 1;
+}
+
+int32_t blood_gioextra_prefs_add_ignore(const char *path) {
+    if (!g_prefs_dialog || !g_ignore_group) return 0;
+    ignore_row_add(path);
+    return 1;
+}
+
+static void on_pref_add_location(void *button, void *user_data) {
+    (void)button;
+    (void)user_data;
+    chooser_open("Select Location to Ignore", 0, 1, g_folder_wake_tag);
+}
+
+int32_t blood_gioextra_prefs_add_add_button(void) {
+    if (!g_ignore_group) return 0;
+    void *add = gtk_button_new_with_label("+ Add Location");
+    if (!add) return 0;
+    gtk_widget_add_css_class(add, "flat");
+    gtk_widget_set_hexpand(add, 1);
+    g_signal_connect_data(add, "clicked", (void (*)(void))on_pref_add_location, NULL, NULL, 0);
+    adw_preferences_group_add(g_ignore_group, add);
+    return 1;
+}
+
+// Drains one queued preferences event. Returns the path length (0 for switch
+// events), -1 when the queue is empty. kind/value are scalar out-params.
+int64_t blood_gioextra_prefs_take(int32_t *kind, int32_t *value, uint8_t *out, size_t cap) {
+    if (g_pref_head == g_pref_tail) return -1;
+    ArborPrefEvent *event = &g_pref_ev[g_pref_head];
+    if (kind) *kind = event->kind;
+    if (value) *value = event->value;
+    size_t n = strlen(event->path);
+    if (out && cap) {
+        size_t copy_n = n < cap ? n : cap - 1u;
+        memcpy(out, event->path, copy_n);
+        out[copy_n] = 0;
+    }
+    g_pref_head = (g_pref_head + 1u) % ARBOR_PREF_EV_CAP;
+    return (int64_t)n;
+}
+
+// ---- Public FFI: about ----------------------------------------------------
+
+int32_t blood_gioextra_present_about(const char *version, const char *icon, const char *comments,
+    const char *website, const char *issues, const char *credits, const char *legal) {
+    void *win = find_main_window();
+    if (!win) return 0;
+    if (g_about_dialog) {
+        adw_dialog_present(g_about_dialog, win);
+        return 1;
+    }
+    void *about = adw_about_dialog_new();
+    if (!about) return 0;
+    g_about_dialog = about;
+    g_signal_connect_data(about, "closed", (void (*)(void))on_about_closed, NULL, NULL, 0);
+
+    adw_about_dialog_set_application_name(about, "Arbor");
+    adw_about_dialog_set_application_icon(about, icon ? icon : "");
+    adw_about_dialog_set_version(about, version ? version : "");
+    adw_about_dialog_set_comments(about, comments ? comments : "");
+    adw_about_dialog_set_developer_name(about, "hakergeniusz");
+    if (website && website[0]) adw_about_dialog_set_website(about, website);
+    if (issues && issues[0]) adw_about_dialog_set_issue_url(about, issues);
+    if (credits && credits[0]) adw_about_dialog_add_link(about, "Credits", credits);
+    if (legal && legal[0]) adw_about_dialog_add_link(about, "Legal", legal);
+    static const char *kImplementationCredits[] = {
+        "Team B - independent clean-room implementation", NULL
+    };
+    adw_about_dialog_add_credit_section(about, "Implementation", kImplementationCredits);
+
+    adw_dialog_present(about, win);
+    return 1;
+}
+
+// ---- Public FFI: keyboard shortcuts --------------------------------------
+
+static void shortcuts_add_item(void *section, const char *title, const char *accelerator) {
+    if (!section) return;
+    void *item = adw_shortcuts_item_new(title, accelerator);
+    if (item) adw_shortcuts_section_add(section, item);
+}
+
+static void *shortcuts_add_section(void *dialog, const char *title) {
+    void *section = adw_shortcuts_section_new(title);
+    if (section) adw_shortcuts_dialog_add(dialog, section);
+    return section;
+}
+
+int32_t blood_gioextra_present_shortcuts(void) {
+    void *win = find_main_window();
+    if (!win) return 0;
+    if (g_shortcuts_dialog) {
+        adw_dialog_present(g_shortcuts_dialog, win);
+        return 1;
+    }
+    void *dialog = adw_shortcuts_dialog_new();
+    if (!dialog) return 0;
+    g_shortcuts_dialog = dialog;
+    g_signal_connect_data(dialog, "closed", (void (*)(void))on_shortcuts_closed, NULL, NULL, 0);
+
+    void *section = shortcuts_add_section(dialog, "General");
+    shortcuts_add_item(section, "Show Help", "F1");
+    shortcuts_add_item(section, "Open Main Menu", "F10");
+    shortcuts_add_item(section, "Quit", "<Ctrl>Q");
+    shortcuts_add_item(section, "Show Keyboard Shortcuts", "<Ctrl>question");
+    shortcuts_add_item(section, "Show Preferences", "<Ctrl>comma");
+
+    section = shortcuts_add_section(dialog, "Scanning");
+    shortcuts_add_item(section, "Scan Folder", "<Ctrl>O");
+    shortcuts_add_item(section, "Refresh Current Location", "<Ctrl>R");
+
+    section = shortcuts_add_section(dialog, "Item Actions");
+    shortcuts_add_item(section, "Open Selected Item", "<Ctrl>Return");
+    shortcuts_add_item(section, "Copy Path to Clipboard", "<Ctrl>C");
+    shortcuts_add_item(section, "Move Selected Item to Trash", "<Ctrl>Delete");
+
+    section = shortcuts_add_section(dialog, "Navigation");
+    shortcuts_add_item(section, "Go Back", "Escape");
+    shortcuts_add_item(section, "Move Selection", "Up Down");
+    shortcuts_add_item(section, "Activate Selected Row", "Return space");
+    shortcuts_add_item(section, "Open Item Context Menu", "<Shift>F10 Menu");
+
+    adw_dialog_present(dialog, win);
+    return 1;
+}
+
+// True while one of the imperatively presented secondary surfaces is open.
+// Blood uses this to suppress main-window Escape/Back handling.
+int32_t blood_gioextra_modal_is_open(void) {
+    return (g_prefs_dialog || g_about_dialog || g_shortcuts_dialog || g_folder_win) ? 1 : 0;
 }
