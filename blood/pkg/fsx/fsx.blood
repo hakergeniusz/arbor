@@ -1,0 +1,163 @@
+/// C23 shim bindings for lstat/st_blocks/st_mtime, statvfs, directory listing
+/// and conservative no-overwrite rename (Linux).
+namespace fsx
+
+@repr(C) @derive(Copy, Eq)
+pub struct Stat {
+    pub size: u64 = 0u64
+    pub blocks: u64 = 0u64
+    pub dev: u64 = 0u64
+    pub ino: u64 = 0u64
+    pub mtime: i64 = 0i64
+    pub mode: u32 = 0u32
+    pub is_dir: i32 = 0i32
+    pub is_symlink: i32 = 0i32
+}
+
+pub shareable extern service Sys {
+    fn lstat(path: std.ffi.CStr, mut out: Stat) -> i32 = "blood_fsx_lstat"
+    fn statvfs(path: std.ffi.CStr, mut total: u64, mut avail: u64) -> i32 = "blood_fsx_statvfs"
+    fn geteuid() -> i32 = "blood_fsx_geteuid"
+    fn now_secs() -> i64 = "blood_fsx_now_secs"
+    fn local_day(ts: i64) -> i64 = "blood_fsx_local_day"
+    fn list(path: std.ffi.CStr, mut out: [u8]) -> i64 = "blood_fsx_list"
+    fn rename_noreplace(from: std.ffi.CStr, to: std.ffi.CStr) -> i32 = "blood_fsx_rename_noreplace"
+    fn realpath(path: std.ffi.CStr, out: [u8]) -> i64 = "blood_fsx_realpath"
+    fn restore_move(from: std.ffi.CStr, to: std.ffi.CStr) -> i32 = "blood_fsx_restore_move"
+    fn remove_tree(path: std.ffi.CStr) -> i32 = "blood_fsx_remove_tree"
+    fn spawn_worker(handle: u64) -> i32 = "blood_fsx_spawn_worker"
+}
+
+/// Thread-safe GLib main-context wakeup (defined in blood-gtk's gobject shim).
+pub shareable extern service Wake {
+    fn idle_wake(slot: u32, payload: i64) -> u32 = "blood_gobj_idle_wake"
+}
+
+pub fn wake_main(slot: u32, payload: i64) needs { Wake } {
+    let _ = Wake.idle_wake(slot, payload)
+}
+
+priv fn cstr(s: str) -> std.ffi.CStr needs { std.mem.Arena } {
+    try { std.ffi.CStr.from_str(s)? } catch { std.Malformed { .. } => c"" }
+}
+
+pub fn lstat(path: str) -> Option<Stat> needs { Sys } {
+    provide { std.mem.Arena } {
+        let st = Stat {}
+        if Sys.lstat(cstr(path), mut st) == 0i32 { return .None }
+        .Some(st)
+    }
+}
+
+pub fn statvfs(path: str) -> Option<(u64, u64)> needs { Sys } {
+    provide { std.mem.Arena } {
+        let total: u64 = 0u64
+        let avail: u64 = 0u64
+        if Sys.statvfs(cstr(path), mut total, mut avail) == 0i32 { return .None }
+        .Some((total, avail))
+    }
+}
+
+pub fn geteuid() -> i32 needs { Sys } { Sys.geteuid() }
+
+pub fn now_secs() -> i64 needs { Sys } { Sys.now_secs() }
+
+pub fn local_day(ts: i64) -> i64 needs { Sys } { Sys.local_day(ts) }
+
+pub fn rename_noreplace(from: str, to: str) -> bool needs { Sys } {
+    provide { std.mem.Arena } { Sys.rename_noreplace(cstr(from), cstr(to)) != 0i32 }
+}
+
+/// Canonical absolute path (resolves symlinks and `.`/`..`), or None when the
+/// path does not exist / cannot be resolved.
+pub fn realpath(path: str) -> Option<str> needs { Sys } {
+    provide { std.mem.Arena } {
+        let buf: [u8] = [0u8; 4096u64]
+        let n = Sys.realpath(cstr(path), buf)
+        if n <= 0i64 { return .None }
+        let len = n.to_u64()
+        try { .Some(std.text.from_utf8_slice(buf[0u64..len])?) } catch { std.Malformed { .. } => .None }
+    }
+}
+
+/// Conservative restore: atomic no-overwrite rename, with a cross-device
+/// copy+publish fallback. Returns false if the destination exists or the
+/// item could not be moved.
+pub fn restore_move(from: str, to: str) -> bool needs { Sys } {
+    provide { std.mem.Arena } { Sys.restore_move(cstr(from), cstr(to)) != 0i32 }
+}
+
+/// Recursively delete a tree without following symlinks. Test/cleanup helper;
+/// the application itself only consumes trash entries through `restore_move`.
+pub fn remove_tree(path: str) -> bool needs { Sys } {
+    provide { std.mem.Arena } { Sys.remove_tree(cstr(path)) != 0i32 }
+}
+
+/// One entry in a directory listing. `name` is lossy UTF-8 for display;
+/// the raw name bytes are preserved in `raw_name` for exact-path dedup.
+pub struct DirEntry {
+    pub name: str = ""
+    pub raw_name: Vec<u8> = []
+    pub size: u64 = 0u64
+    pub blocks: u64 = 0u64
+    pub dev: u64 = 0u64
+    pub mtime: i64 = 0i64
+    pub is_dir: bool = false
+    pub is_symlink: bool = false
+}
+
+priv fn list_into(path: str, mut buf: [u8]) -> i64 needs { Sys } {
+    provide { std.mem.Arena } { Sys.list(cstr(path), mut buf) }
+}
+
+pub fn list(path: str) -> Option<Vec<DirEntry>> needs { Sys } {
+    let out = Vec.new<DirEntry>()
+    let buf = Vec.filled<u8>(1048576u64, 0u8)
+    let n = list_into(path, mut buf.items.slice_mut(0u64, 1048576u64))
+    if n < 0i64 { return .None }
+    let len = n.to_u64()
+    let pos: u64 = 0u64
+    while pos + 40u64 <= len {
+        let name_len = le_u32(buf, pos).to_u64()
+        let flags = le_u32(buf, pos + 4u64)
+        let size = le_u64(buf, pos + 8u64)
+        let blocks = le_u64(buf, pos + 16u64)
+        let dev = le_u64(buf, pos + 24u64)
+        let mtime_bits = le_u64(buf, pos + 32u64)
+        let mtime: i64 = mtime_bits.to_i64()
+        if pos + 40u64 + name_len > len { break }
+        let raw = buf[pos + 40u64 .. pos + 40u64 + name_len].to_vec()
+        let name = lossy_utf8(raw)
+        out.push(DirEntry {
+            name,
+            raw_name: raw,
+            size,
+            blocks,
+            dev,
+            mtime,
+            is_dir: flags & 1u32 != 0u32,
+            is_symlink: flags & 2u32 != 0u32,
+        })
+        pos += 40u64 + name_len
+    }
+    .Some(move out)
+}
+
+priv fn lossy_utf8(bs: [u8]) -> str {
+    try { std.text.from_utf8_slice(bs)? } catch { std.Malformed { .. } => {
+        let s: str = ""
+        for b in bs {
+            s.push("?")
+        }
+        s
+    } }
+}
+
+priv fn le_u32(bs: [u8], at: u64) -> u32 {
+    bs[at].to_u32() | (bs[at + 1u64].to_u32() << 8u32)
+        | (bs[at + 2u64].to_u32() << 16u32) | (bs[at + 3u64].to_u32() << 24u32)
+}
+
+priv fn le_u64(bs: [u8], at: u64) -> u64 {
+    le_u32(bs, at).to_u64() | (le_u32(bs, at + 4u64).to_u64() << 32u64)
+}

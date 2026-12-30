@@ -1,0 +1,1835 @@
+/// Arbor Blood application (GTK4/Libadwaita via blood-gtk adw.app).
+/// Start page cards, recursive sorted rows, Rings/Treemap canvas, prefs,
+/// shortcuts/about, trash confirmation + undo, settings and recents persistence.
+namespace arbor
+
+const BLOOD_APP_ID: str = "io.github.hakergeniusz.Arbor-blood"
+const HELP_URL: str = "https://github.com/hakergeniusz/arbor#readme"
+const VERSION_LABEL: str = "51.0.0-beta.3"
+const ISSUES_URL: str = "https://github.com/hakergeniusz/arbor/issues"
+const CREDITS_URL: str = "https://github.com/hakergeniusz/arbor/blob/main/THIRD_PARTY_LICENSES.md"
+const LEGAL_URL: str = "https://github.com/hakergeniusz/arbor/blob/main/LICENSE"
+// Wake tags reserved in the app besides `WAKE_SCAN` (1) from the scanner.
+priv const WAKE_ROW_MENU: u32 = 2u32
+priv const WAKE_STARTUP: u32 = 3u32
+priv const WAKE_CHART_CLICK: u32 = 4u32
+priv const WAKE_INSTANCE: u32 = 5u32
+priv const WAKE_UNDO_TOAST: u32 = 6u32
+priv const WAKE_ROW_CLICK: u32 = 7u32
+priv const WAKE_TRASH_CONFIRM: u32 = 8u32
+priv const WAKE_MONITOR: u32 = 9u32
+priv const WAKE_PREFS: u32 = 10u32
+priv const WAKE_FOLDER: u32 = 11u32
+
+const MENU_ITEMS: [adw.app.MenuItem; 6] = [
+    adw.app.MenuItem { label: "Scan Folder…", action: "scan_folder", accel: "<Control>o" },
+    adw.app.MenuItem { label: "Clear Recent List", action: "clear_recents", accel: "" },
+    adw.app.MenuItem { label: "Preferences", action: "preferences", accel: "<Control>comma" },
+    adw.app.MenuItem { label: "Keyboard Shortcuts", action: "shortcuts", accel: "<Control>question" },
+    adw.app.MenuItem { label: "Help", action: "help", accel: "F1" },
+    adw.app.MenuItem { label: "About Arbor", action: "about", accel: "" },
+]
+
+const APP_CSS: str = ".infobar { background: alpha(currentColor, 0.09); border-radius: 0; padding: 7px 10px; font-weight: 600; } .mini-badge { padding: 1px 6px; min-height: 16px; min-width: 44px; border-radius: 8px; font-size: 11px; } progressbar.usage-bar > trough { min-height: 8px; border-radius: 4px; background: alpha(currentColor, 0.12); border: none; } progressbar.usage-bar > trough > progress { min-height: 8px; border-radius: 4px; background: @accent_bg_color; } .hue_0 { color: #e01b24; } .hue_1 { color: #ff7800; } .hue_2 { color: #c88800; } .hue_3 { color: #2ec27e; } .hue_4 { color: #3584e4; } .hue_5 { color: #9141ac; } .hue_6 { color: #c061cb; } .hue_7 { color: #986a44; } .error-text { color: #e01b24; } .unmeasured { color: #e5a50a; } button.row-name { padding: 2px 4px; min-height: 26px; } .start-card { background: @card_bg_color; border: 1px solid alpha(currentColor, 0.12); border-radius: 12px; } .disc { background: alpha(currentColor, 0.10); border-radius: 999px; padding: 11px; } .arbor-start-row:hover { background: alpha(currentColor, 0.06); border-radius: 8px; } .selected-row { background: alpha(@accent_bg_color, 0.18); border-radius: 6px; } .location-pill { background: alpha(currentColor, 0.08); border-radius: 10px; padding: 4px 10px; } .crumb-current { font-weight: 600; } .sort-active { font-weight: 600; } .row-spacer { min-width: 24px; }"
+
+/// Extend the static stylesheet with one fill-level class per integer percent
+/// so the row percentage pill renders a proportional blue mini bar.
+priv fn app_css() -> str {
+    let css = APP_CSS.clone()
+    let i: u64 = 0u64
+    while i <= 100u64 {
+        let text = if i >= 50u64 { "white" } else { "currentColor" }
+        css.push("button.mini-badge.pct_${i} { background-image: linear-gradient(to right, @accent_bg_color 0%, @accent_bg_color ${i}%, alpha(currentColor, 0.12) ${i}%, alpha(currentColor, 0.12) 100%); color: ${text}; }")
+        i += 1u64
+    }
+    css
+}
+
+pub struct Row {
+    pub node_index: u64 = 0u64
+    pub path: str = ""
+    pub name: str = ""
+    pub is_dir: bool = false
+    pub is_location: bool = false
+    pub depth: u64 = 0u64
+    pub expanded: bool = false
+    pub has_children: bool = false
+    pub size: u64 = 0u64
+    pub items: u64 = 0u64
+    pub mtime: i64 = -1i64
+    pub size_label: str = ""
+    pub items_label: str = ""
+    pub day_label: str = ""
+    pub percent_label: str = ""
+    pub percent: f64 = 0.0f64
+    pub measured: bool = true
+    pub hue: u8 = 0u8
+    pub error: bool = false
+}
+
+pub struct TreeHit {
+    pub path: str = ""
+    pub is_dir: bool = false
+    pub x: f64 = 0.0f64
+    pub y: f64 = 0.0f64
+    pub w: f64 = 0.0f64
+    pub h: f64 = 0.0f64
+}
+
+pub struct State {
+    pub view: u8 = 0u8
+    pub root: str = ""
+    pub current: str = ""
+    pub rows: Vec<Row> = []
+    pub tree: Tree = Tree {}
+    pub settings: Settings = Settings {}
+    pub home: str = ""
+    pub mounts: Vec<MountInfo> = []
+    pub start_paths: Vec<str> = []
+    pub expanded: Vec<str> = []
+    pub selected_path: str = ""
+    pub hover_path: str = ""
+    pub sort_key: u8 = 1u8
+    pub sort_desc: bool = true
+    pub chart_mode: u8 = 0u8
+    pub canvas_cmds: Vec<gtk.CanvasCmd> = []
+    pub canvas_rev: u64 = 0u64
+    /// Packed chart text labels for the gioextra Cairo overlay (charttext.blood).
+    pub chart_text: Vec<u8> = []
+    pub undo_original: str = ""
+    pub undo_dirs: Vec<str> = []
+    // Canonical (realpath) spelling of the trashed item, used as a second
+    // match key because GIO may record either the as-selected or resolved path.
+    pub undo_canonical: str = ""
+    // When non-empty, the running root rescan should restore this viewed
+    // folder at settle (reconciled to the nearest surviving ancestor).
+    pub refresh_restore: str = ""
+    // Last time (unix seconds) a file-monitor wake triggered a rescan.
+    pub last_auto_refresh: i64 = 0i64
+    pub status: str = ""
+    pub show_chart: bool = true
+    pub cache_scans: bool = true
+    pub scan_active: bool = false
+    pub scan_out: u64 = 0u64
+    pub scan_cancel: u64 = 0u64
+    pub scan_entries: u64 = 0u64
+    pub scan_bytes: u64 = 0u64
+    pub scan_pulse: f64 = 0.0f64
+    pub scan_label: str = ""
+    pub scan_dirty_rows: bool = false
+    pub scan_last_rows_ns: u64 = 0u64
+    pub from_cache: bool = false
+    pub initial_path: str = ""
+    pub window_title: str = ""
+}
+
+@derive(Eq, Show)
+pub enum Msg {
+    ScanPath { path: str }
+    RowClick { path: str, is_dir: bool }
+    ToggleExpand { path: str }
+    MoveSelection { delta: i64 }
+    ActivateSelected
+    OpenRowMenu
+    OpenMainMenu
+    CrumbNavigate { path: str }
+    RowMenuWake
+    ChartClickWake
+    StartupWake
+    InstanceWake
+    ToastUndoWake
+    RowClickWake
+    TrashConfirmWake
+    MonitorWake
+    NavigateUp
+    SelectRow { path: str }
+    SortBy { key: u8 }
+    SetChart { mode: u8 }
+    Back
+    Rescan
+    Home
+    OpenSelected
+    CopySelected
+    AskTrash
+    UndoTrash
+    RemoveIgnore { index: u32 }
+    AddIgnore
+    ClearRecents
+    Menu { action: str }
+    StartActivate { index: i32 }
+    PrefsWake
+    FolderWake
+    Quit
+    ScanWake
+    CancelScan
+    Noop
+}
+
+priv fn load_settings() -> Settings needs { std.sys.Env, std.sys.Fs } {
+    match Settings.default_path() {
+        .Some(p) => Settings.load_from(p)
+        .None => Settings.default()
+    }
+}
+
+priv fn save_settings(s: State) needs { std.sys.Env, std.sys.Fs } {
+    match Settings.default_path() {
+        .Some(p) => { let _ = s.settings.save_to(p) }
+        .None => ()
+    }
+}
+
+priv fn rebuild_start_paths(mut s: State) {
+    let paths: Vec<str> = []
+    if !s.home.is_empty() { paths.push(s.home.clone()) }
+    for m in s.mounts { paths.push(m.root.clone()) }
+    for r in s.settings.recents { paths.push(r.clone()) }
+    s.start_paths = paths
+}
+
+pub fn State.init() -> State needs { std.sys.Env, std.sys.Fs, fsx.Sys } {
+    let st = State {}
+    st.settings = load_settings()
+    let args = std.os.args()
+    let ai: u64 = 0u64
+    while ai < args.len() {
+        let a = args[ai].clone()
+        if !a.is_empty() && !a.starts_with("-") {
+            if a.starts_with("/") {
+                st.initial_path = a
+            } else {
+                let env = std.sys.Env.snapshot()
+                match env.get("PWD") {
+                    .Some(cwd) => { if !cwd.is_empty() { st.initial_path = "$cwd/$a" } }
+                    .None => st.initial_path = a
+                }
+            }
+            break
+        }
+        ai += 1u64
+    }
+    st.home = home_path() ?? ""
+    st.mounts = list_mounts()
+    let mount_roots: Vec<str> = []
+    for m in st.mounts { mount_roots.push(m.root.clone()) }
+    if st.settings.clean_recents(st.home.clone(), mount_roots) {
+        save_settings(st)
+    }
+    st.show_chart = st.settings.show_chart
+    st.cache_scans = st.settings.cache_scans
+    rebuild_start_paths(mut st)
+    st
+}
+
+priv fn is_expanded(s: State, path: str) -> bool {
+    for p in s.expanded { if p == path { return true } }
+    false
+}
+
+priv fn hue_for_path(s: State, path: str) -> u8 {
+    if path == s.root || s.root.is_empty() { return 0u8 }
+    let top = top_ancestor(path, s.root)
+    if top.is_empty() { return 0u8 }
+    let root_idx = Tree.find(s.tree, s.root) ?? return 0u8
+    let kids = s.tree.nodes[root_idx].children.clone()
+    // Stable name order for palette keys.
+    let names: Vec<str> = []
+    for ci in kids {
+        if ci < s.tree.nodes.len() { names.push(s.tree.nodes[ci].name.clone()) }
+    }
+    names.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let i: u64 = 0u64
+    while i < names.len() {
+        if names[i] == top { return (i % 8u64).to_u8() }
+        i += 1u64
+    }
+    0u8
+}
+
+priv fn pad_two(n: u64) -> str {
+    if n < 10u64 { "0${n}" } else { "${n}" }
+}
+
+priv fn percent_label(part: u64, total: u64) -> str {
+    if total == 0u64 { return "0.00%" }
+    let bp = (part.saturating_mul(10000u64)) / total
+    let whole = bp / 100u64
+    let frac = bp % 100u64
+    "${whole}.${pad_two(frac)}%"
+}
+
+priv fn display_name(s: State, path: str) -> str {
+    if path == s.home && !s.home.is_empty() { return "Home Folder" }
+    for m in s.mounts { if m.root == path { return m.name.clone() } }
+    leaf_name(path)
+}
+
+priv fn location_icon(s: State, path: str) -> str {
+    if !s.home.is_empty() && path == s.home { return "user-home-symbolic" }
+    for m in s.mounts { if m.root == path { return "drive-harddisk-symbolic" } }
+    if path == "/" { return "drive-harddisk-symbolic" }
+    "folder-symbolic"
+}
+
+/// Keep the window manager title in sync with the view (docs/02 §8).
+priv fn sync_title(mut s: State) needs { gioextra.Sys } {
+    let t = if s.view == 1u8 && !s.current.is_empty() {
+        display_name(s, s.current)
+    } else {
+        "Devices & Locations"
+    }
+    if t != s.window_title {
+        s.window_title = t.clone()
+        let _ = gioextra.set_window_title(t)
+    }
+}
+
+priv fn sort_children(s: State, kids: Vec<u64>) -> Vec<u64> {
+    let out = kids.clone()
+    out.sort_by { a, b =>
+        if a >= s.tree.nodes.len() || b >= s.tree.nodes.len() { return .Equal }
+        let na = s.tree.nodes[a].name.clone()
+        let nb = s.tree.nodes[b].name.clone()
+        let tie = compare_folder_names(na, nb)
+        let primary = if s.sort_key == 0u8 {
+            tie
+        } else if s.sort_key == 1u8 {
+            let sa = s.tree.nodes[a].size
+            let sb = s.tree.nodes[b].size
+            if sa < sb { std.Ordering.Less } else if sa > sb { std.Ordering.Greater } else { std.Ordering.Equal }
+        } else if s.sort_key == 2u8 {
+            let ia = s.tree.nodes[a].items
+            let ib = s.tree.nodes[b].items
+            if ia < ib { std.Ordering.Less } else if ia > ib { std.Ordering.Greater } else { std.Ordering.Equal }
+        } else {
+            let ma = s.tree.nodes[a].mtime
+            let mb = s.tree.nodes[b].mtime
+            let va = match ma { .Some(v) => v, .None => -1i64 }
+            let vb = match mb { .Some(v) => v, .None => -1i64 }
+            if va < vb { std.Ordering.Less } else if va > vb { std.Ordering.Greater } else { std.Ordering.Equal }
+        };
+        let ord = if s.sort_desc {
+            if primary == .Less { std.Ordering.Greater } else if primary == .Greater { std.Ordering.Less } else { std.Ordering.Equal }
+        } else { primary };
+        if ord == .Equal { tie } else { ord }
+    }
+    out
+}
+
+priv fn row_for_node(s: State, ci: u64, depth: u64, total: u64, now: i64) -> Row needs { fsx.Sys } {
+    let mtime = s.tree.nodes[ci].mtime
+    let day = match mtime { .Some(m) => relative_day(m, now, 0i32), .None => "Unknown" }
+    let mv = match mtime { .Some(m) => m, .None => -1i64 }
+    let path = s.tree.nodes[ci].path.clone()
+    Row {
+        node_index: ci,
+        path: path.clone(),
+        name: s.tree.nodes[ci].name.clone(),
+        is_dir: s.tree.nodes[ci].is_dir,
+        depth,
+        expanded: is_expanded(s, path),
+        has_children: !s.tree.nodes[ci].children.is_empty(),
+        size: s.tree.nodes[ci].size,
+        items: s.tree.nodes[ci].items,
+        mtime: mv,
+        size_label: if s.tree.nodes[ci].error { "-" } else { size(s.tree.nodes[ci].size) },
+        items_label: if s.tree.nodes[ci].error { "" } else { items(s.tree.nodes[ci].items, 0i32) },
+        day_label: day,
+        percent_label: percent_label(s.tree.nodes[ci].size, total),
+        percent: if total > 0u64 { s.tree.nodes[ci].size.to_f64() / total.to_f64() } else { 0.0f64 },
+        measured: s.tree.nodes[ci].measured,
+        hue: hue_for_path(s, path),
+        error: s.tree.nodes[ci].error,
+    }
+}
+
+priv fn collect_rows(s: State, node: u64, depth: u64, total: u64, now: i64, mut rows: Vec<Row>) needs { fsx.Sys } {
+    if node >= s.tree.nodes.len() { return }
+    let children = sort_children(s, s.tree.nodes[node].children.clone())
+    for ci in children {
+        let r = row_for_node(s, ci, depth, total, now)
+        let expanded = r.expanded
+        rows.push(r)
+        if expanded { collect_rows(s, ci, depth + 1u64, total, now, mut rows) }
+    }
+}
+
+priv fn short_name(name: str) -> str {
+    if name.len() <= 18u64 { return name.clone() }
+    let out: str = ""
+    let n: u64 = 0u64
+    for c in name.chars() {
+        if n >= 15u64 { break }
+        out.push(char_str(c))
+        n += 1u64
+    }
+    "${out}…"
+}
+
+priv fn build_rows(mut s: State) needs { fsx.Sys } {
+    let rows: Vec<Row> = []
+    let idx = Tree.find(s.tree, s.current) ?? 0u64
+    let total = s.tree.nodes[idx].size
+    let now = fsx.now_secs()
+    // Pinned location row at top.
+    let mtime = s.tree.nodes[idx].mtime
+    let mv = match mtime { .Some(m) => m, .None => -1i64 }
+    let day = match mtime { .Some(m) => relative_day(m, now, 0i32), .None => "Unknown" }
+    rows.push(Row {
+        node_index: idx,
+        path: s.current.clone(),
+        name: display_name(s, s.current),
+        is_dir: true,
+        is_location: true,
+        depth: 0u64,
+        expanded: false,
+        has_children: !s.tree.nodes[idx].children.is_empty(),
+        size: total,
+        items: s.tree.nodes[idx].items,
+        mtime: mv,
+        size_label: size(total),
+        items_label: items(s.tree.nodes[idx].items, 0i32),
+        day_label: day,
+        percent_label: "",
+        percent: 0.0f64,
+        measured: true,
+        hue: 8u8,
+        error: s.tree.nodes[idx].error,
+    })
+    collect_rows(s, idx, 1u64, total, now, mut rows)
+    s.rows = rows
+}
+
+priv fn root_palette_names(s: State) -> Vec<str> {
+    let names: Vec<str> = []
+    match Tree.find(s.tree, s.root) {
+        .Some(ridx) => {
+            if ridx < s.tree.nodes.len() {
+                let kids = s.tree.nodes[ridx].children.clone()
+                for ci in kids {
+                    if ci < s.tree.nodes.len() { names.push(s.tree.nodes[ci].name.clone()) }
+                }
+                names.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+            }
+        }
+        .None => ()
+    }
+    names
+}
+
+priv fn palette_color(s: State, path: str, names: [str]) -> (f64, f64, f64) {
+    let top = top_ancestor(path, s.root)
+    if top.is_empty() { return (DEGENERATE_R, DEGENERATE_G, DEGENERATE_B) }
+    let idx: u64 = 0u64
+    let i: u64 = 0u64
+    while i < names.len() {
+        if names[i] == top { idx = i; break }
+        i += 1u64
+    }
+    let depth = rel_depth(path, s.root).to_f64()
+    rgba_for_indexed(idx, depth)
+}
+
+const RING_BANDS: u64 = 4u64
+
+priv fn draw_rings_node(s: State, mut d: gtk.CanvasDraw, node: u64, names: [str], cx: f32, cy: f32, center_r: f32, ring_w: f32, depth: u64, start_deg: f64, span_deg: f64) {
+    if depth >= RING_BANDS || node >= s.tree.nodes.len() { return }
+    let kids = sort_children(s, s.tree.nodes[node].children.clone())
+    if kids.is_empty() { return }
+    let total = s.tree.nodes[node].size
+    if total == 0u64 || span_deg <= 0.0 { return }
+    let cur = start_deg
+    for ci in kids {
+        if ci >= s.tree.nodes.len() { continue }
+        let sz = s.tree.nodes[ci].size
+        if sz == 0u64 { continue }
+        let cspan = span_deg * (sz.to_f64() / total.to_f64())
+        if cspan < 0.08 { continue }
+        let (cr0, cg0, cb0) = palette_color(s, s.tree.nodes[ci].path.clone(), names)
+        let hovered = s.hover_path == s.tree.nodes[ci].path
+        let cr = if hovered { std.f64.min(1.0, cr0 + 0.25) } else { cr0 }
+        let cg = if hovered { std.f64.min(1.0, cg0 + 0.25) } else { cg0 }
+        let cb = if hovered { std.f64.min(1.0, cb0 + 0.25) } else { cb0 }
+        let col = gtk.Rgba { r: cr.to_f32(), g: cg.to_f32(), b: cb.to_f32(), a: 1.0f32 }
+        // Top-level children sit on the outermost band; descendants nest inward.
+        let r = center_r + ((RING_BANDS - 1u64 - depth).to_f32() + 0.5f32) * ring_w
+        let selected = s.selected_path == s.tree.nodes[ci].path
+        let mid = (cur + cspan * 0.5f64 - 90.0f64) * std.f64.PI / 180.0f64
+        let ox = if selected { (std.f64.cos(mid) * 4.0f64).to_f32() } else { 0.0f32 }
+        let oy = if selected { (std.f64.sin(mid) * 4.0f64).to_f32() } else { 0.0f32 }
+        let gap = if cspan > 0.8 { 0.35f64 } else { 0.0f64 }
+        let a0 = ((cur + gap - 90.0f64) * std.f64.PI / 180.0f64).to_f32()
+        let a1 = ((cur + cspan - gap - 90.0f64) * std.f64.PI / 180.0f64).to_f32()
+        if a1 > a0 { d.arc(cx + ox, cy + oy, r, a0, a1, ring_w - 1.2f32, col) }
+        if depth + 1u64 < RING_BANDS {
+            draw_rings_node(s, mut d, ci, names, cx, cy, center_r, ring_w, depth + 1u64, cur, cspan)
+        }
+        cur += cspan
+    }
+}
+
+priv fn draw_treemap_node(s: State, mut d: gtk.CanvasDraw, node: u64, names: [str], x: f64, y: f64, w: f64, h: f64, depth: u64, mut labels: Vec<ChartLabel>) {
+    if node >= s.tree.nodes.len() || depth > 3u64 || w < 3.0 || h < 3.0 { return }
+    let kids = sort_children(s, s.tree.nodes[node].children.clone())
+    if kids.is_empty() { return }
+    let total = s.tree.nodes[node].size
+    if total == 0u64 { return }
+    let weights: Vec<f64> = []
+    let kept: Vec<u64> = []
+    for ci in kids {
+        if ci < s.tree.nodes.len() && s.tree.nodes[ci].size > 0u64 {
+            weights.push(s.tree.nodes[ci].size.to_f64())
+            kept.push(ci)
+        }
+    }
+    if weights.is_empty() { return }
+    let rects = squarify(weights.view_of(), x, y, w, h)
+    let i: u64 = 0u64
+    while i < rects.len() && i < kept.len() {
+        let r = rects[i]
+        let ci = kept[i]
+        if r.w >= 1.2 && r.h >= 1.2 {
+            let (cr, cg, cb) = palette_color(s, s.tree.nodes[ci].path.clone(), names)
+            let col = gtk.Rgba { r: cr.to_f32(), g: cg.to_f32(), b: cb.to_f32(), a: 1.0f32 }
+            d.fill_round_rect(r.x.to_f32(), r.y.to_f32(), r.w.to_f32(), r.h.to_f32(), 2.0f32, col)
+            if s.tree.nodes[ci].path == s.selected_path {
+                d.stroke_round_rect(r.x.to_f32(), r.y.to_f32(), r.w.to_f32(), r.h.to_f32(), 2.0f32, 2.5f32, gtk.Rgba.rgb_u8(255u8, 255u8, 255u8))
+            }
+            // A folder we recurse into gets its interior covered by its
+            // children, so its own name is omitted (the reference draws labels
+            // interleaved and child fills paint over the parent label).
+            let can_dive = depth < 3u64 && s.tree.nodes[ci].is_dir && r.w > 14.0 && r.h > 14.0
+                && !s.tree.nodes[ci].children.is_empty()
+            if treemap_label_candidate(r.w, r.h) && !can_dive {
+                let (tr, tg, tb) = contrast_ink(cr, cg, cb)
+                labels.push(ChartLabel {
+                    name: s.tree.nodes[ci].name.clone(),
+                    x: r.x,
+                    y: r.y,
+                    w: r.w,
+                    h: r.h,
+                    font: 12.0f32,
+                    r: tr,
+                    g: tg,
+                    b: tb,
+                    kind: LABEL_KIND_ITEM,
+                    flags: LABEL_FLAG_ELLIPSIZE,
+                })
+            }
+            if can_dive {
+                draw_treemap_node(s, mut d, ci, names, r.x + 2.0, r.y + 2.0, r.w - 4.0, r.h - 4.0, depth + 1u64, mut labels)
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn collect_treemap_hits(s: State, node: u64, x: f64, y: f64, w: f64, h: f64, depth: u64, mut hits: Vec<TreeHit>) {
+    if node >= s.tree.nodes.len() || depth > 3u64 || w < 3.0 || h < 3.0 { return }
+    let kids = sort_children(s, s.tree.nodes[node].children.clone())
+    if kids.is_empty() { return }
+    let total = s.tree.nodes[node].size
+    if total == 0u64 { return }
+    let weights: Vec<f64> = []
+    let kept: Vec<u64> = []
+    for ci in kids {
+        if ci < s.tree.nodes.len() && s.tree.nodes[ci].size > 0u64 {
+            weights.push(s.tree.nodes[ci].size.to_f64())
+            kept.push(ci)
+        }
+    }
+    if weights.is_empty() { return }
+    let rects = squarify(weights.view_of(), x, y, w, h)
+    let i: u64 = 0u64
+    while i < rects.len() && i < kept.len() {
+        let r = rects[i]
+        let ci = kept[i]
+        if r.w >= 1.2 && r.h >= 1.2 {
+            hits.push(TreeHit {
+                path: s.tree.nodes[ci].path.clone(),
+                is_dir: s.tree.nodes[ci].is_dir,
+                x: r.x, y: r.y, w: r.w, h: r.h,
+            })
+            if depth < 3u64 && s.tree.nodes[ci].is_dir && r.w > 14.0 && r.h > 14.0 {
+                if !s.tree.nodes[ci].children.is_empty() {
+                    collect_treemap_hits(s, ci, r.x + 2.0, r.y + 2.0, r.w - 4.0, r.h - 4.0, depth + 1u64, mut hits)
+                }
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn ring_hit_rec(s: State, node: u64, depth: u64, start_deg: f64, span_deg: f64, angle: f64, target_depth: u64) -> Option<str> {
+    if depth >= RING_BANDS || node >= s.tree.nodes.len() { return .None }
+    let kids = sort_children(s, s.tree.nodes[node].children.clone())
+    if kids.is_empty() { return .None }
+    let total = s.tree.nodes[node].size
+    if total == 0u64 || span_deg <= 0.0 { return .None }
+    let cur = start_deg
+    for ci in kids {
+        if ci >= s.tree.nodes.len() { continue }
+        let sz = s.tree.nodes[ci].size
+        if sz == 0u64 { continue }
+        let cspan = span_deg * (sz.to_f64() / total.to_f64())
+        if cspan < 0.08 { continue }
+        let gap = if cspan > 0.8 { 0.35f64 } else { 0.0f64 }
+        if depth == target_depth {
+            if angle >= cur + gap && angle <= cur + cspan - gap {
+                return .Some(s.tree.nodes[ci].path.clone())
+            }
+        } else if depth + 1u64 < RING_BANDS {
+            let nested = ring_hit_rec(s, ci, depth + 1u64, cur, cspan, angle, target_depth)
+            if nested is .Some(hit) { return .Some(hit) }
+        }
+        cur += cspan
+    }
+    .None
+}
+
+priv fn ring_hit(s: State, x: f64, y: f64) -> Option<str> {
+    let idx = Tree.find(s.tree, s.current) ?? return .None
+    let dx = x - 180.0f64
+    let dy = y - 180.0f64
+    let dist = std.f64.hypot(dx, dy)
+    let center_r = 34.4f64
+    let ring_w = 34.4f64
+    if dist < center_r || dist >= 172.0f64 { return .None }
+    let band = std.f64.floor((dist - center_r) / ring_w).to_u64()
+    if band >= RING_BANDS { return .None }
+    let target_depth = RING_BANDS - 1u64 - band
+    let angle = std.f64.rem_euclid(std.f64.atan2(dy, dx) * 180.0 / std.f64.PI + 90.0, 360.0)
+    ring_hit_rec(s, idx, 0u64, 0.0f64, 360.0f64, angle, target_depth)
+}
+
+priv fn handle_chart_hover(mut s: State) needs { fsx.Sys, gioextra.Sys } {
+    match gioextra.take_chart_hover() {
+        .Some((x, y, w, h, active)) => {
+            if s.view != 1u8 || s.chart_mode != 0u8 { return }
+            let next = if active {
+                let sx = if w > 0i32 { x * 360.0f64 / w.to_f64() } else { x }
+                let sy = if h > 0i32 { y * 360.0f64 / h.to_f64() } else { y }
+                ring_hit(s, sx, sy) ?? ""
+            } else { "" }
+            if next != s.hover_path {
+                s.hover_path = next
+                build_canvas(mut s)
+            }
+        }
+        .None => ()
+    }
+}
+
+priv fn handle_chart_click(mut s: State) needs { fsx.Sys, gioextra.Sys } {
+    if s.view != 1u8 || s.chart_mode != 1u8 { return }
+    match gioextra.take_chart_click() {
+        .Some((x, y, w, h, presses)) => {
+            let sx = if w > 0i32 { x * 360.0f64 / w.to_f64() } else { x }
+            let sy = if h > 0i32 { y * 360.0f64 / h.to_f64() } else { y }
+            let idx = Tree.find(s.tree, s.current) ?? return
+            let src = Tree.find(s.tree, s.selected_path) ?? idx
+            let src_node = if src < s.tree.nodes.len() && s.tree.nodes[src].is_dir { src } else { idx }
+            let hits: Vec<TreeHit> = []
+            collect_treemap_hits(s, src_node, 4.0, 4.0, 352.0, 352.0, 0u64, mut hits)
+            let i = hits.len()
+            while i > 0u64 {
+                i -= 1u64
+                let hit = hits[i]
+                if point_in_rect(sx, sy, hit.x, hit.y, hit.w, hit.h) {
+                    if presses >= 2i32 {
+                        if hit.is_dir {
+                            s.current = hit.path.clone()
+                            s.selected_path = ""
+                            select_largest(mut s)
+                            build_rows(mut s)
+                            build_canvas(mut s)
+                        }
+                    } else {
+                        select_row(mut s, hit.path.clone())
+                    }
+                    return
+                }
+            }
+        }
+        .None => ()
+    }
+}
+
+priv fn build_canvas(mut s: State) {
+    let d = gtk.CanvasDraw.new(128u64)
+    d.fill_bg(gtk.Rgba.rgb_u8(246u8, 246u8, 246u8))
+    let labels: Vec<ChartLabel> = []
+    let idx = Tree.find(s.tree, s.current) ?? 0u64
+    let names = root_palette_names(s)
+    if s.chart_mode == 0u8 {
+        // Rings: four concentric bands from the current folder's subtree,
+        // golden-angle palette keyed by the scan root's sorted children.
+        let cx = 180.0f32
+        let cy = 180.0f32
+        let outer = 172.0f64
+        let ring_w = outer / 5.0f64
+        let center_r = outer - 4.0f64 * ring_w
+        let center_d = center_r - 2.0f64
+        draw_rings_node(s, mut d, idx, names.view_of(), cx, cy, center_r.to_f32(), ring_w.to_f32(), 0u64, 0.0f64, 360.0f64)
+        d.fill_circle(cx, cy, center_d.to_f32(), gtk.Rgba.rgb_u8(255u8, 255u8, 255u8))
+        d.arc(cx, cy, center_d.to_f32(), 0.0f32, 6.283185f32, 1.5f32, gtk.Rgba.rgb_u8(210u8, 210u8, 210u8))
+        // Center total (docs/04 §7): the current location's size in dark
+        // ink on the white center circle. The fixed 360 px canvas makes the
+        // circle smaller than the reference's responsive one, so the C side
+        // shrinks the font to fit.
+        let total = if idx < s.tree.nodes.len() { size(s.tree.nodes[idx].size) } else { "" }
+        labels.push(ChartLabel {
+            name: total,
+            x: 180.0f64 - center_d,
+            y: 180.0f64 - center_d,
+            w: center_d * 2.0f64,
+            h: center_d * 2.0f64,
+            font: 14.0f32,
+            r: 0.2f64,
+            g: 0.2f64,
+            b: 0.2f64,
+            kind: LABEL_KIND_CENTER,
+            flags: 0u32,
+        })
+    } else {
+        // Treemap follows the selection: the selected folder's subtree, or
+        // the current folder when a file or nothing is selected.
+        let src = Tree.find(s.tree, s.selected_path) ?? idx
+        let src_node = if src < s.tree.nodes.len() && s.tree.nodes[src].is_dir { src } else { idx }
+        let empty_dir = src_node < s.tree.nodes.len() && s.tree.nodes[src_node].children.is_empty()
+        if empty_dir {
+            // Degenerate state (docs/04 §9): one flat gray tile with the
+            // folder name centered.
+            d.fill_round_rect(6.0f32, 6.0f32, 348.0f32, 348.0f32, 0.0f32,
+                gtk.Rgba { r: DEGENERATE_R.to_f32(), g: DEGENERATE_G.to_f32(), b: DEGENERATE_B.to_f32(), a: 1.0f32 })
+            let dir_name = s.tree.nodes[src_node].name.clone()
+            labels.push(ChartLabel {
+                name: dir_name,
+                x: 6.0f64,
+                y: 6.0f64,
+                w: 348.0f64,
+                h: 348.0f64,
+                font: 13.0f32,
+                r: 0.15f64,
+                g: 0.15f64,
+                b: 0.15f64,
+                kind: LABEL_KIND_ITEM,
+                flags: LABEL_FLAG_ELLIPSIZE,
+            })
+        } else {
+            draw_treemap_node(s, mut d, src_node, names.view_of(), 4.0, 4.0, 352.0, 352.0, 0u64, mut labels)
+        }
+    }
+    s.chart_text = pack_chart_text(labels.view_of())
+    s.canvas_cmds = d.cmds
+    s.canvas_rev += 1u64
+}
+
+priv fn is_permanent_location(s: State, path: str) -> bool {
+    if path == s.home && !s.home.is_empty() { return true }
+    for m in s.mounts { if m.root == path { return true } }
+    false
+}
+
+@export("blood_arbor_scan_worker")
+pub fn scan_worker(handle: u64) -> i32 needs { fsx.Sys, fsx.Wake } {
+    match std.hot.try_box_into_inner<ScanConfig>(handle) {
+        .Some(cfg) => run_scan(cfg)
+        .None => ()
+    }
+    0
+}
+
+priv fn select_largest(mut s: State) {
+    let idx = Tree.find(s.tree, s.current) ?? return
+    let kids = s.tree.nodes[idx].children.clone()
+    let best: str = ""
+    let best_size = 0u64
+    for ci in kids {
+        if ci < s.tree.nodes.len() {
+            let n = s.tree.nodes[ci]
+            if !n.path.is_empty() && (best.is_empty() || n.size > best_size) {
+                best = n.path.clone()
+                best_size = n.size
+            }
+        }
+    }
+    if !best.is_empty() { s.selected_path = best }
+}
+
+priv fn cancel_running_scan(mut s: State) {
+    if s.scan_active && s.scan_cancel != 0u64 {
+        cancel_scan(s.scan_cancel)
+    }
+    s.scan_active = false
+    s.scan_out = 0u64
+    s.scan_cancel = 0u64
+}
+
+priv fn cache_age_label(scanned_at: i64) -> str needs { fsx.Sys } {
+    let now = fsx.now_secs()
+    let age = if now > scanned_at { now - scanned_at } else { 0i64 }
+    if age < 60i64 { return "just now" }
+    if age < 3600i64 { return "${age / 60i64} minutes ago" }
+    if age < 86400i64 {
+        let h = age / 3600i64
+        if h == 1i64 { return "1 hour ago" }
+        return "${h} hours ago"
+    }
+    "more than a day ago"
+}
+
+priv fn start_scan(mut s: State, path: str, use_cache: bool, mut cmds: adw.app.Cmds<Msg>)
+    needs { fsx.Sys, fsx.Wake, gioextra.Sys, std.sys.Env, std.sys.Fs } {
+    let stat = fsx.lstat(path)
+    let is_dir = match stat { .Some(st) => st.is_dir != 0i32, .None => false }
+    if !is_dir { return }
+    cancel_running_scan(mut s)
+    let (out, cancel) = new_boxes()
+    let job = ScanConfig {
+        root: path.clone(),
+        recursive_mounts: s.settings.recursive_mounts,
+        ignored: s.settings.ignored.clone(),
+        out_box: out,
+        cancel_box: cancel,
+    }
+    let job_box: u64 = match std.hot.try_box_new_shared<ScanConfig>(move job) {
+        .Ok(h) => h
+        .Err(_) => 0u64
+    }
+    let spawned = if job_box != 0u64 { fsx.Sys.spawn_worker(job_box) } else { 0i32 }
+    s.root = path.clone()
+    s.current = path.clone()
+    s.selected_path = ""
+    s.hover_path = ""
+    s.expanded.clear()
+    s.view = 1u8
+    s.from_cache = false
+    if use_cache && s.settings.cache_scans {
+        if load(path) is .Some(snap) {
+            if !is_expired(snap.scanned_at) {
+                let age = cache_age_label(snap.scanned_at)
+                s.tree = snap.tree
+                s.from_cache = true
+                cmds.toast("Restored scan from cache (${age})", 3u32)
+            }
+        }
+    }
+    if !s.from_cache {
+        let tree = Tree.new_dir(EntryMeta {
+            name: leaf_name(path),
+            path: path.clone(),
+            is_dir: true,
+            error: false,
+            own_size: 0u64,
+            mtime: .None,
+        })
+        s.tree = move tree
+    }
+    s.scan_out = out
+    s.scan_cancel = cancel
+    s.scan_active = true
+    s.scan_entries = 0u64
+    s.scan_bytes = 0u64
+    s.scan_pulse = 0.0f64
+    s.scan_label = if s.from_cache { "Refreshing…" } else { "Scanning…" }
+    s.scan_dirty_rows = false
+    let now = std.perf.now_ns()
+    s.scan_last_rows_ns = now
+    if s.from_cache { select_largest(mut s) }
+    build_rows(mut s)
+    build_canvas(mut s)
+    if spawned == 0i32 {
+        // Fallback: run on the calling thread and settle immediately.
+        if job_box != 0u64 {
+            match std.hot.try_box_into_inner<ScanConfig>(job_box) {
+                .Some(cfg) => run_scan(cfg)
+                .None => ()
+            }
+        }
+        poll_scan(mut s, mut cmds)
+    }
+    // Best-effort live-refresh watch on the scanned root. Re-installing on
+    // every scan also cancels the previous watch's pending debounce, so the
+    // change this scan itself just made (trash/undo) does not queue a second
+    // rescan. Locations GIO cannot monitor keep working via manual Refresh.
+    let _ = gioextra.watch_directory(path, WAKE_MONITOR)
+}
+
+/// Full re-scan of the scanned root that keeps the folder the user is viewing.
+/// The viewed path is reconciled against the fresh tree at settle, landing on
+/// the nearest surviving ancestor if it was removed externally.
+priv fn request_refresh(mut s: State, mut cmds: adw.app.Cmds<Msg>)
+    needs { fsx.Sys, fsx.Wake, gioextra.Sys, std.sys.Env, std.sys.Fs } {
+    if s.root.is_empty() { return }
+    s.refresh_restore = s.current.clone()
+    start_scan(mut s, s.root.clone(), false, mut cmds)
+}
+
+priv fn poll_scan(mut s: State, mut cmds: adw.app.Cmds<Msg>)
+    needs { fsx.Sys, fsx.Wake, gioextra.Sys, std.sys.Env, std.sys.Fs } {
+    if !s.scan_active || s.scan_out == 0u64 { return }
+    let ups = drain_updates(s.scan_out)
+    if ups.is_empty() { return }
+    let finished = false
+    let cancelled = false
+    let failed = false
+    let failed_path = ""
+    for u in move ups {
+        match move u {
+            .DirListed { entries } => {
+                // Stale-while-revalidate: a fresh listing replaces any
+                // already-measured (cached) children of its parent first.
+                let parents: Vec<str> = []
+                let i: u64 = 0u64
+                while i < entries.len() {
+                    let pp = parent_path(entries[i].path.clone())
+                    if !pp.is_empty() {
+                        let seen = false
+                        let j: u64 = 0u64
+                        while j < parents.len() {
+                            if parents[j] == pp { seen = true }
+                            j += 1u64
+                        }
+                        if !seen {
+                            parents.push(pp.clone())
+                            match Tree.find(s.tree, pp) {
+                                .Some(pidx) => {
+                                    if pidx < s.tree.nodes.len() && s.tree.nodes[pidx].is_dir && s.tree.nodes[pidx].measured {
+                                        Tree.clear_children(mut s.tree, pidx)
+                                    }
+                                }
+                                .None => ()
+                            }
+                        }
+                    }
+                    i += 1u64
+                }
+                s.scan_entries += entries.len()
+                let bi: u64 = 0u64
+                while bi < entries.len() {
+                    s.scan_bytes += entries[bi].own_size
+                    bi += 1u64
+                }
+                if apply_update(mut s.tree, .DirListed { entries: entries }) {
+                    s.scan_dirty_rows = true
+                }
+            }
+            .DirListedEmpty { path } => {
+                if apply_update(mut s.tree, .DirListedEmpty { path: path.clone() }) {
+                    s.scan_dirty_rows = true
+                }
+            }
+            .DirMeasured { path, size, items, error, mtime } => {
+                if apply_update(mut s.tree, .DirMeasured { path: path.clone(), size, items, error, mtime }) {
+                    s.scan_dirty_rows = true
+                }
+            }
+            .Finished { root } => {
+                finished = true
+            }
+            .Failed { path } => {
+                failed = true
+                failed_path = path
+            }
+            .Cancelled => cancelled = true
+        }
+    }
+    if finished {
+        s.scan_active = false
+        s.scan_out = 0u64
+        s.scan_cancel = 0u64
+        s.scan_dirty_rows = false
+        s.scan_label = ""
+        s.from_cache = false
+        if s.settings.cache_scans && !s.root.is_empty() {
+            let mtime = match fsx.lstat(s.root) { .Some(st) => st.mtime, .None => 0i64 }
+            let _ = save(s.tree, s.root.clone(), mtime)
+        }
+        if !s.root.is_empty() && !is_permanent_location(s, s.root) {
+            s.settings.push_recent(s.root.clone())
+        }
+        save_settings(s)
+        rebuild_start_paths(mut s)
+        if !s.refresh_restore.is_empty() {
+            // A refresh was preserving the viewed folder: re-resolve it in the
+            // fresh tree and walk up to the nearest surviving ancestor if an
+            // external change deleted it (reference ensure_current_folder).
+            let wanted = s.refresh_restore.clone()
+            s.refresh_restore = ""
+            s.current = surviving_path(s.tree, wanted, s.root)
+            s.selected_path = ""
+            select_largest(mut s)
+        } else if s.current == s.root {
+            select_largest(mut s)
+        }
+        build_rows(mut s)
+        build_canvas(mut s)
+        return
+    }
+    if failed {
+        let was_cache = s.from_cache
+        let root_path = s.root.clone()
+        s.scan_active = false
+        s.scan_out = 0u64
+        s.scan_cancel = 0u64
+        s.scan_label = ""
+        s.from_cache = false
+        if was_cache {
+            cmds.toast("Could not refresh “${root_path}” — showing cached data", 3u32)
+            build_rows(mut s)
+            build_canvas(mut s)
+        } else {
+            s.view = 0u8
+            s.rows.clear()
+            s.selected_path = ""
+            let p = if failed_path.is_empty() { root_path } else { failed_path }
+            cmds.toast("“${p}” is not a valid folder", 3u32)
+        }
+        return
+    }
+    if cancelled {
+        s.scan_active = false
+        s.scan_out = 0u64
+        s.scan_cancel = 0u64
+        s.scan_label = ""
+        s.from_cache = false
+        return
+    }
+    // Live counters + pulsing progress bar while the worker streams updates.
+    s.scan_label = "${items(s.scan_entries, 0i32)} · ${size(s.scan_bytes)} scanned"
+    s.scan_pulse = s.scan_pulse + 0.45f64
+    if s.scan_pulse > 6.283185307f64 { s.scan_pulse = 0.0f64 }
+    let now = std.perf.now_ns()
+    if s.scan_dirty_rows && now.saturating_sub(s.scan_last_rows_ns) >= 120000000u64 {
+        if s.current != s.root { select_largest(mut s) }
+        build_rows(mut s)
+        s.scan_dirty_rows = false
+        s.scan_last_rows_ns = now
+    }
+}
+
+priv fn select_row(mut s: State, path: str) {
+    s.selected_path = path.clone()
+    if s.chart_mode == 1u8 { build_canvas(mut s) }
+}
+
+priv fn activate_row(mut s: State, path: str, is_dir: bool, mut cmds: adw.app.Cmds<Msg>)
+    needs { fsx.Sys, fsx.Wake, gioextra.Sys, std.sys.Env, std.sys.Fs } {
+    if is_dir {
+        s.current = path.clone()
+        s.selected_path = ""
+        if s.root.is_empty() {
+            start_scan(mut s, path, true, mut cmds)
+        } else {
+            select_largest(mut s)
+            build_rows(mut s)
+            build_canvas(mut s)
+        }
+    } else {
+        select_row(mut s, path)
+    }
+}
+
+priv fn move_selection(mut s: State, delta: i64) {
+    let candidates: Vec<u64> = []
+    let i: u64 = 0u64
+    while i < s.rows.len() {
+        if !s.rows[i].is_location { candidates.push(i) }
+        i += 1u64
+    }
+    if candidates.is_empty() { return }
+    let cur: i64 = -1i64
+    let ci: u64 = 0u64
+    while ci < candidates.len() {
+        if s.rows[candidates[ci]].path == s.selected_path { cur = ci.to_i64(); break }
+        ci += 1u64
+    }
+    let next = step_index(cur, delta, candidates.len())
+    if next < 0i64 { return }
+    s.selected_path = s.rows[candidates[next.to_u64()]].path.clone()
+    if s.chart_mode == 1u8 { build_canvas(mut s) }
+}
+
+priv fn activate_path(mut s: State, path: str, mut cmds: adw.app.Cmds<Msg>)
+    needs { fsx.Sys, fsx.Wake, gioextra.Sys, std.sys.Env, std.sys.Fs } {
+    if path.is_empty() { return }
+    let i: u64 = 0u64
+    while i < s.rows.len() {
+        if s.rows[i].path == path {
+            if s.rows[i].is_location {
+                // Activating the pinned location row goes to its parent.
+                if s.current != s.root && !s.root.is_empty() {
+                    s.current = parent_path(s.current)
+                    if !path_starts_with(s.current, s.root) { s.current = s.root.clone() }
+                    s.selected_path = ""
+                    select_largest(mut s)
+                    build_rows(mut s)
+                    build_canvas(mut s)
+                }
+            } else {
+                activate_row(mut s, s.rows[i].path.clone(), s.rows[i].is_dir, mut cmds)
+            }
+            return
+        }
+        i += 1u64
+    }
+}
+
+priv fn activate_selected(mut s: State, mut cmds: adw.app.Cmds<Msg>)
+    needs { fsx.Sys, fsx.Wake, gioextra.Sys, std.sys.Env, std.sys.Fs } {
+    activate_path(mut s, s.selected_path.clone(), mut cmds)
+}
+
+priv fn crumb_label(s: State, path: str) -> str {
+    if path == "/" { return "/" }
+    short_name(display_name(s, path))
+}
+
+priv fn open_selected(mut s: State, mut cmds: adw.app.Cmds<Msg>) needs { gioextra.Sys } {
+    if !s.selected_path.is_empty() {
+        let ok = gioextra.open_uri("file://${s.selected_path}")
+        if !ok { cmds.toast("Failed to open file", 3u32) }
+    }
+}
+
+priv fn copy_selected(mut s: State, mut cmds: adw.app.Cmds<Msg>) needs { gioextra.Sys } {
+    if !s.selected_path.is_empty() {
+        let _ = gioextra.clipboard_set_text(s.selected_path)
+        cmds.toast("Copied to clipboard", 2u32)
+    }
+}
+
+priv fn ask_trash(mut s: State) needs { fsx.Sys, gioextra.Sys } {
+    if s.selected_path.is_empty() { return }
+    let p = s.selected_path.clone()
+    let kind = if fsx.lstat(p) is .Some(st) { if st.is_dir != 0i32 { "folder" } else { "file" } } else { "item" }
+    let name = leaf_name(p)
+    let label = if kind == "file" { "File" } else { "Folder" }
+    let explanation = if kind == "file" {
+        "The file will be moved to the Trash. You can restore it from the Trash later."
+    } else {
+        "The folder and all of its contents will be moved to the Trash. You can restore it from the Trash later."
+    }
+    let body = "${label}: ${name}\nPath: ${p}\n\n${explanation}"
+    // R3: the shim's confirm dialog defaults to Cancel; only the explicit
+    // destructive response wakes us with a pending confirmation.
+    let _ = gioextra.confirm_dialog("Move ${kind} to Trash?", body, "Cancel", "Move to Trash", WAKE_TRASH_CONFIRM)
+}
+
+priv fn perform_trash(mut s: State, mut cmds: adw.app.Cmds<Msg>)
+    needs { fsx.Sys, fsx.Wake, gioextra.Sys, std.sys.Env, std.sys.Fs } {
+    if s.selected_path.is_empty() { return }
+    let path = s.selected_path.clone()
+    let st = fsx.lstat(path)
+    if st is .None {
+        cmds.toast("Item no longer exists", 3u32)
+        s.selected_path = ""
+        return
+    }
+    let is_dir = match st { .Some(meta) => meta.is_dir != 0i32, .None => false }
+    let kind = if is_dir { "folder" } else { "file" }
+    let record = undo_record(path)
+    if trash(path) {
+        s.undo_original = path.clone()
+        s.undo_canonical = record.original.clone()
+        s.undo_dirs = record.search_dirs.clone()
+        s.selected_path = ""
+        if !gioextra.show_undo_toast("Moved to Trash", 5u32, "Undo", WAKE_UNDO_TOAST) {
+            cmds.toast("Moved to Trash", 3u32)
+        }
+        request_refresh(mut s, mut cmds)
+    } else {
+        cmds.toast("Failed to move ${kind} to Trash", 3u32)
+    }
+}
+
+priv fn undo_trash(mut s: State, mut cmds: adw.app.Cmds<Msg>)
+    needs { fsx.Sys, fsx.Wake, gioextra.Sys, std.sys.Env, std.sys.Fs } {
+    if s.undo_original.is_empty() { return }
+    let original = s.undo_original.clone()
+    let record = TrashRecord {
+        original: original.clone(),
+        search_dirs: s.undo_dirs.clone(),
+        original_alias: s.undo_canonical.clone(),
+    }
+    match find_entry(record) {
+        .Some(entry) => match restore(entry, original) {
+            .Ok(_) => {
+                s.undo_original = ""
+                s.undo_canonical = ""
+                s.undo_dirs.clear()
+                cmds.toast("Restored from Trash", 3u32)
+                request_refresh(mut s, mut cmds)
+            }
+            .Err(reason) => cmds.toast("Failed to restore from Trash: ${reason}", 3u32)
+        }
+        .None => cmds.toast("Failed to restore from Trash: entry not found", 3u32)
+    }
+}
+
+/// Navigate to a breadcrumb segment: inside the scanned tree it re-centers the
+/// list, above the scan root it starts a fresh scan of that folder.
+priv fn navigate_crumb(mut s: State, path: str, mut cmds: adw.app.Cmds<Msg>)
+    needs { fsx.Sys, fsx.Wake, gioextra.Sys, std.sys.Env, std.sys.Fs } {
+    if path == s.current || path.is_empty() { return }
+    if !s.root.is_empty() && path_starts_with(path, s.root) && Tree.find(s.tree, path).is_some() {
+        s.current = path.clone()
+        s.selected_path = ""
+        select_largest(mut s)
+        build_rows(mut s)
+        build_canvas(mut s)
+    } else {
+        start_scan(mut s, path, true, mut cmds)
+    }
+}
+
+/// Apply the choice delivered by the right-click row context menu
+/// ("action\npath", see `gioextra.take_row_action`).
+priv fn handle_row_action(mut s: State, mut cmds: adw.app.Cmds<Msg>)
+    needs { fsx.Sys, gioextra.Sys } {
+    match gioextra.take_row_action() {
+        .Some(text) => {
+            let nl = text.find("\n") ?? text.len()
+            let action = text[0u64..nl].clone()
+            let path = if nl < text.len() { text[nl + 1u64..text.len()].clone() } else { "" }
+            if path.is_empty() { return }
+            s.selected_path = path
+            if action == "open" { open_selected(mut s, mut cmds) }
+            else if action == "copy" { copy_selected(mut s, mut cmds) }
+            else if action == "trash" { ask_trash(mut s) }
+        }
+        .None => ()
+    }
+}
+
+fn shortcut_matches(query: str, label: str, accel: str) -> bool {
+    let q = std.text.ascii_lower_str(query.trim().clone())
+    if q.is_empty() { return true }
+    let hay = std.text.ascii_lower_str("${label} ${accel}")
+    hay.contains(q)
+}
+
+pub fn draw(s: State, mut v: adw.app.View<Msg>) {
+    v.on_wake(WAKE_SCAN, { _ => .ScanWake })
+    v.on_wake(WAKE_ROW_MENU, { _ => .RowMenuWake })
+    v.on_wake(WAKE_STARTUP, { _ => .StartupWake })
+    v.on_wake(WAKE_CHART_CLICK, { _ => .ChartClickWake })
+    v.on_wake(WAKE_INSTANCE, { _ => .InstanceWake })
+    v.on_wake(WAKE_UNDO_TOAST, { _ => .ToastUndoWake })
+    v.on_wake(WAKE_ROW_CLICK, { _ => .RowClickWake })
+    v.on_wake(WAKE_TRASH_CONFIRM, { _ => .TrashConfirmWake })
+    v.on_wake(WAKE_MONITOR, { _ => .MonitorWake })
+    v.on_wake(WAKE_PREFS, { _ => .PrefsWake })
+    v.on_wake(WAKE_FOLDER, { _ => .FolderWake })
+    v.on_file_result("scan", { r => .FileDone { tag: "scan", res: r.clone() } })
+    v.on_file_result("ignore", { r => .FileDone { tag: "ignore", res: r.clone() } })
+    v.shortcut("scan", "<Control>o", .Menu { action: "scan_folder" })
+    v.shortcut("refresh", "<Control>r", .Rescan)
+    v.shortcut("prefs", "<Control>comma", .Menu { action: "preferences" })
+    v.shortcut("shortcuts", "<Control>question", .Menu { action: "shortcuts" })
+    v.shortcut("help", "F1", .Menu { action: "help" })
+    v.shortcut("quit", "<Control>q", .Quit)
+    v.shortcut("open_sel", "<Control>Return", .OpenSelected)
+    v.shortcut("copy_sel", "<Control>c", .CopySelected)
+    v.shortcut("trash_sel", "<Control>Delete", .AskTrash)
+    v.shortcut("nav_up", "Up", .MoveSelection { delta: -1i64 })
+    v.shortcut("nav_down", "Down", .MoveSelection { delta: 1i64 })
+    v.shortcut("activate", "Return", .ActivateSelected)
+    v.shortcut("activate_space", "space", .ActivateSelected)
+    v.shortcut("back_esc", "Escape", .Back)
+    v.shortcut("item_menu", "<Shift>F10", .OpenRowMenu)
+    v.shortcut("item_menu_key", "Menu", .OpenRowMenu)
+    v.shortcut("main_menu", "F10", .OpenMainMenu)
+
+    if s.view == 0u8 {
+        v.toolbar_view("start_tv", "Devices & Locations", "") { mut v =>
+            v.header_end { mut v =>
+                v.menu_button("main_menu", "open-menu-symbolic", "Main Menu", MENU_ITEMS[..], { act => .Menu { action: act.clone() } })
+                v.css("main-menu")
+            }
+            v.scroll("start_scroll") { mut v =>
+                v.clamp("start_clamp", 628i32) { mut v =>
+                v.vbox("start_page", 12i32) { mut v =>
+                    v.heading("This Device")
+                    v.xalign(0.0f32)
+                    v.vbox("start_list", 0i32) { mut v =>
+                        if !s.home.is_empty() {
+                            v.hbox("start_home_row", 12i32) { mut v =>
+                                v.image("start_home_icon", "user-home-symbolic", 18i32)
+                                v.css("disc")
+                                v.align(.Center, .Center)
+                                v.vbox("start_home_text", 0i32) { mut v =>
+                                    v.label("start_home_title", "Home Folder")
+                                    v.xalign(0.0f32)
+                                    v.label("start_home_sub", s.home.clone())
+                                    v.xalign(0.0f32)
+                                    v.css("dim-label")
+                                    v.css("caption")
+                                }
+                                v.hexpand(true)
+                                v.icon_button("start_home_go", "go-next-symbolic", s.home.clone(), .ScanPath { path: s.home.clone() })
+                                v.css("flat")
+                                v.css("dim-label")
+                            }
+                            v.margin_all(10i32)
+                            v.tooltip(s.home.clone())
+                            v.css("arbor-start-row")
+                        }
+                        let mi: u64 = 0u64
+                        while mi < s.mounts.len() {
+                            let m = s.mounts[mi]
+                            let frac = if m.total > 0u64 { ((m.total - m.available).to_f64() / m.total.to_f64()) } else { 0.0f64 }
+                            v.vbox("mount_row_${mi}", 6i32) { mut v =>
+                                v.hbox("mount_top_${mi}", 12i32) { mut v =>
+                                    v.image("mount_icon_${mi}", "drive-harddisk-symbolic", 18i32)
+                                    v.css("disc")
+                                    v.align(.Center, .Center)
+                                    v.vbox("mount_text_${mi}", 0i32) { mut v =>
+                                        v.label("mount_title_${mi}", m.name.clone())
+                                        v.xalign(0.0f32)
+                                        v.label("mount_sub_${mi}", m.root.clone())
+                                        v.xalign(0.0f32)
+                                        v.css("dim-label")
+                                        v.css("caption")
+                                    }
+                                    v.hexpand(true)
+                                    v.vbox("mount_space_${mi}", 0i32) { mut v =>
+                                        v.label("mount_avail_${mi}", "${size(m.available)} Available")
+                                        v.xalign(1.0f32)
+                                        v.label("mount_total_${mi}", "${size(m.total)} Total")
+                                        v.xalign(1.0f32)
+                                        v.css("dim-label")
+                                        v.css("caption")
+                                    }
+                                    v.icon_button("mount_go_${mi}", "go-next-symbolic", m.root.clone(), .ScanPath { path: m.root.clone() })
+                                    v.css("flat")
+                                    v.css("dim-label")
+                                }
+                                v.progress(frac, "")
+                                v.css("usage-bar")
+                                v.margins(2i32, 0i32, 52i32, 36i32)
+                            }
+                            v.margin_all(10i32)
+                            v.tooltip(m.root.clone())
+                            v.css("arbor-start-row")
+                            mi += 1u64
+                        }
+                        let ri: u64 = 0u64
+                        while ri < s.settings.recents.len() {
+                            let p = s.settings.recents[ri].clone()
+                            v.hbox("recent_row_${ri}", 12i32) { mut v =>
+                                v.image("recent_icon_${ri}", "folder-symbolic", 18i32)
+                                v.css("disc")
+                                v.align(.Center, .Center)
+                                v.vbox("recent_text_${ri}", 0i32) { mut v =>
+                                    v.label("recent_title_${ri}", display_name(s, p.clone()))
+                                    v.xalign(0.0f32)
+                                    v.label("recent_sub_${ri}", p.clone())
+                                    v.xalign(0.0f32)
+                                    v.css("dim-label")
+                                    v.css("caption")
+                                }
+                                v.hexpand(true)
+                                v.icon_button("recent_go_${ri}", "go-next-symbolic", p.clone(), .ScanPath { path: p.clone() })
+                                v.css("flat")
+                                v.css("dim-label")
+                            }
+                            v.margin_all(10i32)
+                            v.tooltip(p.clone())
+                            v.css("arbor-start-row")
+                            ri += 1u64
+                        }
+                    }
+                    v.css("start-card")
+                    if !s.settings.recents.is_empty() {
+                        v.pill("Clear Recent List", .ClearRecents)
+                    }
+                }
+                v.margin_all(24i32)
+                }
+            }
+        }
+        return
+    }
+
+    v.toolbar_view("result_tv", "", "") { mut v =>
+        v.header_button_start("back_btn", "go-previous-symbolic", "Back", .Back)
+        // Location breadcrumb starts at the scanned location (not `/`) and
+        // grows as the user navigates into subfolders (docs/02 §3).
+        let crumbs = crumb_chain(s.root.clone(), s.current.clone())
+        v.header_start { mut v =>
+            v.hbox("crumbs", 2i32) { mut v =>
+                let icon = location_icon(s, s.current.clone())
+                if !icon.is_empty() {
+                    v.image("crumb_icon", icon, 16i32)
+                    v.css("dim-label")
+                }
+                let ci: u64 = 0u64
+                while ci < crumbs.len() {
+                    let cp = crumbs[ci].clone()
+                    if ci > 0u64 {
+                        v.label("crumb_sep_${ci}", "›")
+                        v.css("dim-label")
+                    }
+                    v.button("crumb_${ci}", crumb_label(s, cp), .CrumbNavigate { path: cp.clone() })
+                    v.css("flat")
+                    v.css("pill")
+                    v.css("row-name")
+                    if cp == s.current { v.css("crumb-current") } else { v.css("dim-label") }
+                    v.tooltip(cp)
+                    ci += 1u64
+                }
+            }
+            v.css("location-pill")
+            v.hexpand(true)
+        }
+        v.header_button_end("rescan_btn", "view-refresh-symbolic", "Refresh", .Rescan)
+        v.vbox("result_body", 0i32) { mut v =>
+            v.label("infobar_lbl", "Files may take more space than shown")
+            v.css("infobar")
+            if s.scan_active {
+                let frac = 0.12f64 + 0.76f64 * (0.5f64 + 0.5f64 * std.f64.sin(s.scan_pulse))
+                v.hbox("scan_progress_row", 8i32) { mut v =>
+                    v.progress_bar("scan_progress", frac, s.scan_label.clone())
+                    v.hexpand(true)
+                }
+                v.css("scan-progress")
+                v.margin_all(4i32)
+            }
+            v.hbox("result_panes", 0i32) { mut v =>
+                v.vbox("list_pane", 4i32) { mut v =>
+                    v.hbox("col_header", 4i32) { mut v =>
+                        let f_mark = if s.sort_key == 0u8 { if s.sort_desc { " ▼" } else { " ▲" } } else { "" }
+                        v.button("hdr_folder", "Folder${f_mark}", .SortBy { key: 0u8 })
+                        v.css("flat")
+                        if s.sort_key == 0u8 { v.css("sort-active") } else { v.css("dim-label") }
+                        v.label("hdr_folder_fill", "")
+                        v.hexpand(true)
+                        let s_mark = if s.sort_key == 1u8 { if s.sort_desc { " ▼" } else { " ▲" } } else { "" }
+                        v.button("hdr_size", "Size${s_mark}", .SortBy { key: 1u8 })
+                        v.css("flat")
+                        if s.sort_key == 1u8 { v.css("sort-active") } else { v.css("dim-label") }
+                        v.size_request(74i32, -1i32)
+                        let i_mark = if s.sort_key == 2u8 { if s.sort_desc { " ▼" } else { " ▲" } } else { "" }
+                        v.button("hdr_items", "Contents${i_mark}", .SortBy { key: 2u8 })
+                        v.css("flat")
+                        if s.sort_key == 2u8 { v.css("sort-active") } else { v.css("dim-label") }
+                        v.size_request(80i32, -1i32)
+                        let m_mark = if s.sort_key == 3u8 { if s.sort_desc { " ▼" } else { " ▲" } } else { "" }
+                        v.button("hdr_mod", "Modified${m_mark}", .SortBy { key: 3u8 })
+                        v.css("flat")
+                        if s.sort_key == 3u8 { v.css("sort-active") } else { v.css("dim-label") }
+                        v.size_request(70i32, -1i32)
+                    }
+                    v.scroll("rows_scroll") { mut v =>
+                        if s.rows.is_empty() {
+                            v.status(adw.app.StatusOptions { icon: "folder-symbolic", title: "Empty folder", description: "No items to show here." })
+                        } else {
+                            v.vbox("rows_box", 2i32) { mut v =>
+                                let i: u64 = 0u64
+                                while i < s.rows.len() {
+                                    let r = s.rows[i]
+                                    v.hbox("row_${i}", 4i32) { mut v =>
+                                        if r.depth > 0u64 {
+                                            v.label("indent_${i}", "")
+                                            v.size_request((r.depth * 16u64).to_i32(), -1i32)
+                                        }
+                                        if r.is_location {
+                                            if s.current != s.root && !s.root.is_empty() {
+                                                v.icon_button("up_${i}", "go-up-symbolic", "Up", .NavigateUp)
+                                                v.css("flat")
+                                                v.size_request(24i32, -1i32)
+                                            }
+                                        } else if r.is_dir {
+                                            v.icon_button("exp_${i}", if r.expanded { "pan-down-symbolic" } else { "pan-end-symbolic" }, if r.expanded { "Collapse" } else { "Expand" }, .ToggleExpand { path: r.path.clone() })
+                                            v.css("flat")
+                                            v.size_request(24i32, -1i32)
+                                        } else {
+                                            v.label("exp_sp_${i}", "")
+                                            v.css("row-spacer")
+                                            v.size_request(24i32, -1i32)
+                                        }
+                                        if !r.is_location {
+                                            let bucket = (r.percent * 100.0f64 + 0.5f64).to_u64()
+                                            let level = if bucket > 100u64 { 100u64 } else { bucket }
+                                            v.button("pct_${i}", r.percent_label.clone(), .RowClick { path: r.path.clone(), is_dir: r.is_dir })
+                                            v.css("flat")
+                                            v.css("mini-badge")
+                                            v.css("pct_${level}")
+                                            v.size_request(62i32, -1i32)
+                                        }
+                                        v.button("name_${i}", short_name(r.name.clone()), .RowClick { path: r.path.clone(), is_dir: r.is_dir })
+                                        v.css("flat")
+                                        v.css("row-name")
+                                        if r.error { v.css("error-text") }
+                                        else if r.is_dir && !r.measured { v.css("unmeasured") }
+                                        v.label("name_fill_${i}", "")
+                                        v.hexpand(true)
+                                        v.label("sz_${i}", r.size_label.clone())
+                                        v.css("dim-label")
+                                        v.size_request(74i32, -1i32)
+                                        v.label("it_${i}", r.items_label.clone())
+                                        v.css("dim-label")
+                                        v.size_request(80i32, -1i32)
+                                        v.label("md_${i}", r.day_label.clone())
+                                        v.css("dim-label")
+                                        v.size_request(70i32, -1i32)
+                                    }
+                                    // Right-click menu target: the shim reads this class + tooltip.
+                                    // Whole-row click target: same class + tooltip (outside buttons).
+                                    v.tooltip(r.path.clone())
+                                    if !r.is_location && !r.path.is_empty() {
+                                        v.css("arbor-row")
+                                        if r.path == s.selected_path { v.css("selected-row") }
+                                    }
+                                    i += 1u64
+                                }
+                            }
+                            v.hexpand(true)
+                        }
+                    }
+                    v.expand(.Vertical)
+                    v.hexpand(true)
+                }
+                if s.show_chart {
+                    v.vbox("chart_pane", 4i32) { mut v =>
+                        if s.scan_active {
+                            v.status(adw.app.StatusOptions { icon: "folder-symbolic", title: "Scanning…", description: s.scan_label.clone() })
+                            v.expand(.Vertical)
+                        } else {
+                            v.canvas("chart_canvas", 360i32, 360i32, s.canvas_cmds.view_of(), s.canvas_rev)
+                            v.css("arbor-chart")
+                            v.align(.Center, .Center)
+                        }
+                        v.hbox("chart_toggles", 4i32) { mut v =>
+                            v.label("toggle_spacer", "")
+                            v.hexpand(true)
+                            v.pill("Rings Chart", .SetChart { mode: 0u8 })
+                            if s.chart_mode == 0u8 { v.css("suggested-action") }
+                            v.pill("Treemap Chart", .SetChart { mode: 1u8 })
+                            if s.chart_mode == 1u8 { v.css("suggested-action") }
+                        }
+                        v.hexpand(true)
+                    }
+                }
+            }
+            v.hexpand(true)
+            v.expand(.Both)
+            v.margin_all(8i32)
+        }
+    }
+}
+
+pub fn on(mut s: State, move msg: Msg, mut cmds: adw.app.Cmds<Msg>)
+    needs { fsx.Sys, fsx.Wake, gioextra.Sys, std.sys.Env, std.sys.Fs } {
+    match move msg {
+        .ScanPath { path } => { start_scan(mut s, path, true, mut cmds) }
+        .RowClick { path, is_dir } => activate_row(mut s, path, is_dir, mut cmds)
+        .MoveSelection { delta } => move_selection(mut s, delta)
+        .ActivateSelected => activate_selected(mut s, mut cmds)
+        .OpenRowMenu => {
+            if !s.selected_path.is_empty() {
+                let _ = gioextra.show_row_menu_for_path(s.selected_path.clone())
+            }
+        }
+        .OpenMainMenu => {
+            let _ = gioextra.popup_main_menu()
+        }
+        .ToggleExpand { path } => {
+            let kept: Vec<str> = []
+            let had = is_expanded(s, path)
+            for p in s.expanded { if p != path { kept.push(p.clone()) } }
+            if !had { kept.push(path) }
+            s.expanded = kept
+            build_rows(mut s)
+        }
+        .NavigateUp => {
+            if s.current != s.root && !s.root.is_empty() {
+                s.current = parent_path(s.current)
+                if !path_starts_with(s.current, s.root) { s.current = s.root.clone() }
+                s.selected_path = ""
+                select_largest(mut s)
+                build_rows(mut s)
+                build_canvas(mut s)
+            }
+        }
+        .SelectRow { path } => select_row(mut s, path)
+        .SortBy { key } => {
+            if s.sort_key == key { s.sort_desc = !s.sort_desc }
+            else { s.sort_key = key; s.sort_desc = true }
+            build_rows(mut s)
+        }
+        .SetChart { mode } => {
+            s.chart_mode = mode
+            build_canvas(mut s)
+        }
+        .Back => {
+            // A native dialog/chooser owns input while open; GTK/Escape closes
+            // it itself, so the main-window Back action must not navigate.
+            if gioextra.modal_is_open() {
+                ()
+            } else if s.view == 1u8 {
+                if s.current == s.root || s.root.is_empty() {
+                    cancel_running_scan(mut s)
+                    gioextra.watch_cancel()
+                    s.view = 0u8
+                    s.rows.clear()
+                    s.selected_path = ""
+                    s.hover_path = ""
+                } else {
+                    s.current = parent_path(s.current)
+                    if !path_starts_with(s.current, s.root) { s.current = s.root.clone() }
+                    s.selected_path = ""
+                    build_rows(mut s)
+                    build_canvas(mut s)
+                }
+            }
+        }
+        .Rescan => request_refresh(mut s, mut cmds),
+        .Home => {
+            gioextra.watch_cancel()
+            s.view = 0u8
+        }
+        .OpenSelected => open_selected(mut s, mut cmds)
+        .CopySelected => copy_selected(mut s, mut cmds)
+        .AskTrash => ask_trash(mut s)
+        .CrumbNavigate { path } => navigate_crumb(mut s, path, mut cmds)
+        .RowMenuWake => handle_row_action(mut s, mut cmds)
+        .ChartClickWake => {
+            handle_chart_click(mut s)
+            handle_chart_hover(mut s)
+        }
+        .TrashConfirmWake => {
+            if gioextra.take_confirm() { perform_trash(mut s, mut cmds) }
+        }
+        .ToastUndoWake => {
+            if gioextra.take_toast_action() { undo_trash(mut s, mut cmds) }
+        }
+        .RowClickWake => {
+            match gioextra.take_row_click() {
+                .Some(clicked) => {
+                    if s.view == 1u8 {
+                        activate_path(mut s, clicked, mut cmds)
+                    } else if !clicked.is_empty() {
+                        let stat = fsx.lstat(clicked)
+                        let is_dir = match stat { .Some(st) => st.is_dir != 0i32, .None => false }
+                        if is_dir {
+                            start_scan(mut s, clicked, true, mut cmds)
+                        } else {
+                            cmds.toast("“${clicked}” is not a valid folder", 3u32)
+                        }
+                    }
+                }
+                .None => ()
+            }
+        }
+        .InstanceWake => {
+            let _ = gioextra.present_window()
+            match gioextra.take_instance_text() {
+                .Some(p) => {
+                    if !p.is_empty() {
+                        let stat = fsx.lstat(p)
+                        let is_dir = match stat { .Some(st) => st.is_dir != 0i32, .None => false }
+                        if is_dir {
+                            start_scan(mut s, p, true, mut cmds)
+                        } else {
+                            cmds.toast("“${p}” is not a valid folder", 3u32)
+                        }
+                    }
+                }
+                .None => ()
+            }
+        }
+        .UndoTrash => undo_trash(mut s, mut cmds)
+        .RemoveIgnore { index } => {
+            let i = index.to_u64()
+            if i < s.settings.ignored.len() {
+                let p = s.settings.ignored[i].clone()
+                s.settings.remove_ignored(p)
+                save_settings(s)
+            }
+        }
+        .AddIgnore => {
+            let _ = gioextra.choose_folder("Select Location to Ignore", false, 1i32, WAKE_FOLDER)
+        }
+        .ClearRecents => {
+            s.settings.clear_recents()
+            save_settings(s)
+            rebuild_start_paths(mut s)
+        }
+        .PrefsWake => {
+            // The native preferences dialog queues one event per switch toggle
+            // or ignore-row add/remove; drain the whole queue before re-render.
+            while true {
+                match gioextra.prefs_take() {
+                    .Some(ev) => {
+                        if ev.kind == 1i32 {
+                            s.show_chart = ev.value
+                            s.settings.show_chart = ev.value
+                            save_settings(s)
+                        } else if ev.kind == 2i32 {
+                            s.cache_scans = ev.value
+                            s.settings.cache_scans = ev.value
+                            save_settings(s)
+                        } else if ev.kind == 3i32 {
+                            s.settings.recursive_mounts = ev.value
+                            save_settings(s)
+                        } else if ev.kind == 4i32 {
+                            s.settings.add_ignored(ev.path)
+                            save_settings(s)
+                        } else if ev.kind == 5i32 {
+                            s.settings.remove_ignored(ev.path)
+                            save_settings(s)
+                        }
+                    }
+                    .None => break
+                }
+            }
+        }
+        .Menu { action } => {
+            if action == "scan_folder" {
+                let _ = gioextra.choose_folder("Select Folder", s.settings.recursive_mounts, 0i32, WAKE_FOLDER)
+            } else if action == "clear_recents" {
+                s.settings.clear_recents()
+                save_settings(s)
+                rebuild_start_paths(mut s)
+            } else if action == "preferences" {
+                let _ = gioextra.present_preferences(s.show_chart, s.cache_scans, s.settings.recursive_mounts, WAKE_PREFS, WAKE_FOLDER)
+                for ig in s.settings.ignored {
+                    let _ = gioextra.prefs_add_ignore(ig.clone())
+                }
+                let _ = gioextra.prefs_add_add_button()
+            } else if action == "shortcuts" {
+                let _ = gioextra.present_shortcuts()
+            } else if action == "help" {
+                if !gioextra.open_uri(HELP_URL) { cmds.toast("Failed to open help", 3u32) }
+            } else if action == "about" {
+                let comments = "See where your disk space grows. Blood beta, MITNC-1.0-Contributor; original MIT notices preserved."
+                let _ = gioextra.present_about(VERSION_LABEL, BLOOD_APP_ID, comments, HELP_URL, ISSUES_URL, CREDITS_URL, LEGAL_URL)
+            } else if action == "issues" {
+                let _ = gioextra.open_uri(ISSUES_URL)
+            } else if action == "credits" {
+                let _ = gioextra.open_uri(CREDITS_URL)
+            } else if action == "legal" {
+                let _ = gioextra.open_uri(LEGAL_URL)
+            }
+        }
+        .FolderWake => {
+            match gioextra.folder_take() {
+                .Some(outcome) => {
+                    if outcome.status == 2i32 {
+                        cmds.toast("“${outcome.path}” is not a valid folder", 3u32)
+                    } else if outcome.status == 1i32 {
+                        if outcome.purpose == 1i32 {
+                            // Preferences "Add Location": persist and insert the
+                            // row into the already-open native dialog.
+                            s.settings.add_ignored(outcome.path)
+                            save_settings(s)
+                            let _ = gioextra.prefs_add_ignore(outcome.path)
+                        } else {
+                            // Scan Folder: the checkbox state becomes the scan
+                            // config before start_scan reads it.
+                            s.settings.recursive_mounts = outcome.recursive
+                            save_settings(s)
+                            start_scan(mut s, outcome.path, true, mut cmds)
+                        }
+                    }
+                }
+                .None => ()
+            }
+        }
+        .StartActivate { index } => {
+            let i = index.to_i64()
+            if i >= 0i64 && i.to_u64() < s.start_paths.len() {
+                let path = s.start_paths[i.to_u64()].clone()
+                start_scan(mut s, path, true, mut cmds)
+            }
+        }
+        .ScanWake => poll_scan(mut s, mut cmds)
+        .MonitorWake => {
+            // The C side already debounced the event burst. Re-check the pure
+            // policy because view/scan state can change while the wake is
+            // queued, and throttle to avoid rescan storms from busy trees.
+            if monitor_allows_refresh(s.view, s.root, s.scan_active) {
+                let now = fsx.now_secs()
+                if s.last_auto_refresh == 0i64 || now - s.last_auto_refresh >= 3i64 {
+                    s.last_auto_refresh = now
+                    request_refresh(mut s, mut cmds)
+                }
+            }
+        }
+        .StartupWake => {
+            // The window exists now: attach the right-click row menu,
+            // the whole-row click gesture and the treemap pointer gesture.
+            let _ = gioextra.install_row_menu(WAKE_ROW_MENU)
+            let _ = gioextra.install_row_clicks(WAKE_ROW_CLICK)
+            let _ = gioextra.install_chart_gestures(WAKE_CHART_CLICK)
+            if !s.initial_path.is_empty() {
+                let p = s.initial_path.clone()
+                s.initial_path = ""
+                let stat = fsx.lstat(p)
+                let is_dir = match stat { .Some(st) => st.is_dir != 0i32, .None => false }
+                if is_dir {
+                    start_scan(mut s, p, true, mut cmds)
+                } else {
+                    cmds.toast("“${p}” is not a valid folder", 3u32)
+                }
+            }
+        }
+        .CancelScan => cancel_running_scan(mut s)
+        .Quit => cmds.quit()
+        .Noop => ()
+    }
+    // Publish the chart text overlay (ring total / treemap names) to the
+    // worktree-local Cairo shim. The buffer is a packed value copy; the C
+    // side copies it again, so this only needs to happen once per update.
+    let _ = gioextra.set_chart_text(s.chart_text.view_of())
+    sync_title(mut s)
+}
+
+pub fn main() -> u8 needs { std.sys.Host } fails { gobject.GError } {
+    provide { fsx.Sys, fsx.Wake, gioextra.Sys, gobject.Sys, gtk.Sys, adw.Sys } {
+        let st = State.init()
+        // Single instance (docs/01 §9, S06): claim the well-known bus name;
+        // a second launch forwards its CLI folder to the running window and
+        // exits before creating any GTK window.
+        let inst = gioextra.instance_claim(BLOOD_APP_ID, "io.github.hakergeniusz.Arbor", "/io/github/hakergeniusz/Arbor", WAKE_INSTANCE, st.initial_path)
+        if inst == 0i32 { return 0u8 }
+        let win_w = 960i32
+        let win_h = 600i32
+        match st.settings.window_size {
+            .Some(ws) => {
+                if ws.width >= 360i32 && ws.height >= 280i32 {
+                    win_w = ws.width
+                    win_h = ws.height
+                }
+            }
+            .None => ()
+        }
+        let cfg = adw.app.RunConfig {
+            app_id: BLOOD_APP_ID,
+            title: "Devices & Locations",
+            width: win_w,
+            height: win_h,
+            css: app_css(),
+        }
+        fsx.wake_main(WAKE_STARTUP, 0i64)
+        let rc = adw.app.launch_with(cfg, st, draw, on)?
+        // Persist the size the window had when it closed (recorded by gioextra).
+        match gioextra.window_last_size() {
+            .Some((w, h)) => {
+                if w >= 360i32 && h >= 280i32 {
+                    let cur = load_settings()
+                    cur.window_size = .Some(WindowSize { width: w, height: h })
+                    match Settings.default_path() {
+                        .Some(p) => { let _ = cur.save_to(p) }
+                        .None => ()
+                    }
+                }
+            }
+            .None => ()
+        }
+        rc
+    }
+}

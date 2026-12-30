@@ -1,0 +1,382 @@
+/// Data model for scan results (docs/03 §3, docs/04 §4).
+/// A flat node arena avoids recursive borrows and keeps path descent O(depth)
+/// via a per-folder name index built once a folder crosses 32 children.
+namespace arbor
+
+pub const NO_PARENT: u64 = 18446744073709551615u64
+pub const CHILD_INDEX_MIN: u64 = 32u64
+
+@derive(Eq, Show)
+pub struct EntryMeta {
+    pub name: str = ""
+    pub path: str = ""
+    pub is_dir: bool = false
+    pub error: bool = false
+    pub own_size: u64 = 0u64
+    pub mtime: Option<i64> = .None
+}
+
+pub struct Node {
+    pub parent: u64 = NO_PARENT
+    pub name: str = ""
+    pub path: str = ""
+    pub is_dir: bool = false
+    pub error: bool = false
+    pub own_size: u64 = 0u64
+    pub size: u64 = 0u64
+    pub items: u64 = 0u64
+    pub mtime: Option<i64> = .None
+    pub measured: bool = false
+    pub children: Vec<u64> = []
+    pub child_index: Map<str, u64> = Map.new<str, u64>()
+    pub detached: bool = false
+}
+
+pub struct Tree {
+    pub nodes: Vec<Node> = []
+    pub root: u64 = 0u64
+}
+
+pub fn node_contribution(st_size: u64, st_blocks: u64) -> u64 {
+    std.num.max(st_size, st_blocks * 512u64)
+}
+
+pub fn make_dir_node(meta: EntryMeta, parent: u64) -> Node {
+    Node {
+        parent,
+        name: meta.name.clone(),
+        path: meta.path.clone(),
+        is_dir: true,
+        error: meta.error,
+        own_size: meta.own_size,
+        size: meta.own_size,
+        items: 1u64,
+        mtime: meta.mtime,
+        measured: false,
+    }
+}
+
+pub fn make_file_node(meta: EntryMeta, parent: u64) -> Node {
+    Node {
+        parent,
+        name: meta.name.clone(),
+        path: meta.path.clone(),
+        is_dir: false,
+        error: false,
+        own_size: meta.own_size,
+        size: meta.own_size,
+        items: 1u64,
+        mtime: meta.mtime,
+        measured: true,
+    }
+}
+
+pub fn Tree.new_dir(meta: EntryMeta) -> Tree {
+    Tree { nodes: [make_dir_node(meta, NO_PARENT)], root: 0u64 }
+}
+
+pub fn Tree.new_file(meta: EntryMeta) -> Tree {
+    Tree { nodes: [make_file_node(meta, NO_PARENT)], root: 0u64 }
+}
+
+/// Path of the node's parent component (component-aware, no trailing slash).
+pub fn parent_path(path: str) -> str {
+    let trimmed = if path.ends_with("/") && path.len() > 1u64 { path[0u64..path.len() - 1u64] } else { path }
+    let slash = trimmed.rfind("/") ?? return ""
+    if slash == 0u64 { "/" } else { trimmed[0u64..slash].clone() }
+}
+
+pub fn leaf_name(path: str) -> str {
+    let trimmed = if path.ends_with("/") && path.len() > 1u64 { path[0u64..path.len() - 1u64] } else { path }
+    let slash = trimmed.rfind("/") ?? return trimmed.clone()
+    trimmed[slash + 1u64..trimmed.len()].clone()
+}
+
+/// True when `path` is inside or equal to `prefix` (component-aware).
+pub fn path_starts_with(path: str, prefix: str) -> bool {
+    if path == prefix { return true }
+    let p = if prefix.ends_with("/") && prefix.len() > 1u64 { prefix[0u64..prefix.len() - 1u64] } else { prefix }
+    if p == "/" { return path.starts_with("/") }
+    if !path.starts_with(p) { return false }
+    if path.len() <= p.len() { return false }
+    path.byte(p.len()) == 47u8
+}
+
+pub fn join_path(dir: str, name: str) -> str {
+    if dir == "/" { return "/$name" }
+    if dir.ends_with("/") { return "$dir$name" }
+    "$dir/$name"
+}
+
+/// Number of path components below `root_path`.
+pub fn rel_depth(path: str, root_path: str) -> u64 {
+    if path == root_path { return 0u64 }
+    if !path_starts_with(path, root_path) { return 0u64 }
+    let base = if root_path == "/" { 1u64 } else { root_path.len() + 1u64 }
+    let rest = path[base..path.len()].clone()
+    let n: u64 = 0u64
+    for c in rest.split("/") {
+        if !c.is_empty() { n += 1u64 }
+    }
+    n
+}
+
+/// Top-level ancestor name below the scan root, or "" for the root itself.
+pub fn top_ancestor(path: str, root_path: str) -> str {
+    if path == root_path { return "" }
+    if !path_starts_with(path, root_path) { return "" }
+    let base = if root_path == "/" { 1u64 } else { root_path.len() + 1u64 }
+    let rest = path[base..path.len()].clone()
+    let first = rest.find("/") ?? return rest.clone()
+    rest[0u64..first].clone()
+}
+
+pub fn Tree.child_by_name(t: Tree, node: u64, name: str) -> Option<u64> {
+    let idx = t.nodes[node].child_index.lookup(name)
+    if idx.is_some() { return idx }
+    let children = t.nodes[node].children.clone()
+    for c in children {
+        if t.nodes[c].name == name { return .Some(c) }
+    }
+    .None
+}
+
+pub fn Tree.rebuild_index(mut t: Tree, node: u64) {
+    let map = Map.new<str, u64>()
+    let children = t.nodes[node].children.clone()
+    for c in children {
+        map.insert(t.nodes[c].name.clone(), c)
+    }
+    t.nodes[node].child_index = move map
+}
+
+pub fn Tree.push_child(mut t: Tree, parent: u64, child: u64) {
+    let name = t.nodes[child].name.clone()
+    t.nodes[parent].children.push(child)
+    t.nodes[child].parent = parent
+    if t.nodes[parent].child_index.len() > 0u64 {
+        t.nodes[parent].child_index.insert(name, child)
+    } else if t.nodes[parent].children.len() >= CHILD_INDEX_MIN {
+        Tree.rebuild_index(mut t, parent)
+    }
+}
+
+pub fn Tree.find(t: Tree, path: str) -> Option<u64> {
+    if t.nodes.len() == 0u64 { return .None }
+    let root_path = t.nodes[t.root].path.clone()
+    if root_path == path { return .Some(t.root) }
+    if !path_starts_with(path, root_path) { return .None }
+    let base = if root_path == "/" { 1u64 } else { root_path.len() + 1u64 }
+    if path.len() <= base { return .None }
+    let rest = path[base..path.len()].clone()
+    let cur = t.root
+    for comp in rest.split("/") {
+        cur = Tree.child_by_name(t, cur, comp)?
+    }
+    .Some(cur)
+}
+
+/// Finalize a folder's aggregates from the currently known children.
+pub fn Tree.finalize_from_children(mut t: Tree, node: u64) {
+    let children = t.nodes[node].children.clone()
+    let own = t.nodes[node].own_size
+    let size = own
+    let items: u64 = 1u64
+    for c in children {
+        size += t.nodes[c].size
+        items += t.nodes[c].items
+    }
+    t.nodes[node].size = size
+    t.nodes[node].items = items
+    t.nodes[node].measured = true
+}
+
+/// Drop all children of a node (cache-refresh prune path).
+pub fn Tree.clear_children(mut t: Tree, node: u64) {
+    t.nodes[node].children.clear()
+    t.nodes[node].child_index = Map.new<str, u64>()
+    t.nodes[node].size = t.nodes[node].own_size
+    t.nodes[node].items = 1u64
+    t.nodes[node].measured = false
+}
+
+/// Merge a batch of `EntryMeta` into the tree. Returns the number of new nodes.
+/// Entries are grouped by parent so wide batches perform one root-to-parent
+/// descent per directory instead of one per entry.
+pub fn Tree.merge_entries(mut t: Tree, move entries: Vec<EntryMeta>) -> u64 {
+    let groups: Map<str, Vec<EntryMeta>> = Map.new<str, Vec<EntryMeta>>()
+    let order: Vec<str> = []
+    for meta in move entries {
+        let pp = parent_path(meta.path)
+        if pp.is_empty() { continue }
+        match groups.get_view(pp) {
+            .Some(_) => {}
+            .None => {
+                groups.insert(pp.clone(), Vec.new<EntryMeta>())
+                order.push(pp.clone())
+            }
+        }
+        let bucket = match groups.remove(pp.clone()) { .Some(v) => v, .None => continue }
+        bucket.push(move meta)
+        groups.insert(pp, move bucket)
+    }
+    let merged: u64 = 0u64
+    for pp in order {
+        let parent = Tree.find(t, pp) ?? continue
+        let bucket = match groups.remove(pp) { .Some(v) => v, .None => continue }
+        for meta in bucket {
+            if Tree.child_by_name(t, parent, meta.name).is_some() { continue }
+            let node = if meta.is_dir {
+                make_dir_node(meta, parent)
+            } else {
+                make_file_node(meta, parent)
+            }
+            let id = t.nodes.len()
+            t.nodes.push(move node)
+            Tree.push_child(mut t, parent, id)
+            t.nodes[parent].size += t.nodes[id].size
+            t.nodes[parent].items += 1u64
+            merged += 1u64
+        }
+    }
+    merged
+}
+
+/// Apply a `DirMeasured` aggregate and roll the size delta up to every strict
+/// ancestor. Returns false when the path is not in the tree.
+pub fn Tree.apply_measured(mut t: Tree, path: str, size: u64, items: u64, error: bool, mtime: i64) -> bool {
+    let idx = Tree.find(t, path) ?? return false
+    let old = t.nodes[idx].size
+    t.nodes[idx].size = size
+    t.nodes[idx].items = items
+    t.nodes[idx].error = error
+    t.nodes[idx].mtime = .Some(mtime)
+    t.nodes[idx].measured = true
+    let delta = size.saturating_sub(old)
+    if delta > 0u64 {
+        let cur = t.nodes[idx].parent
+        while cur != NO_PARENT {
+            t.nodes[cur].size = t.nodes[cur].size.saturating_add(delta)
+            cur = t.nodes[cur].parent
+        }
+    }
+    true
+}
+
+/// Remove the node at `path` from its parent's children and recompute the
+/// ancestor chain's aggregates. Returns the detached node's id (its subtree
+/// remains in the arena but is unreachable).
+pub fn Tree.detach(mut t: Tree, path: str) -> Option<u64> {
+    let idx = Tree.find(t, path)?
+    let parent = t.nodes[idx].parent
+    if parent == NO_PARENT { return .None }
+    let children = t.nodes[parent].children.clone()
+    let pos: u64 = 0u64
+    while pos < children.len() {
+        if children[pos] == idx { break }
+        pos += 1u64
+    }
+    if pos >= children.len() { return .None }
+    let _ = try { t.nodes[parent].children.remove(pos)? } catch { std.NotFound { .. } => return .None }
+    t.nodes[parent].child_index = Map.new<str, u64>()
+    t.nodes[idx].detached = true
+    let cur = parent
+    while cur != NO_PARENT {
+        Tree.finalize_from_children(mut t, cur)
+        cur = t.nodes[cur].parent
+    }
+    .Some(idx)
+}
+
+fn ascii_fold(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+/// Case-insensitive folder-name comparison (ties broken by case-sensitive bytes).
+pub fn compare_folder_names(a: str, b: str) -> Ordering {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let n = if ab.len() < bb.len() { ab.len() } else { bb.len() }
+    let i: u64 = 0u64
+    while i < n {
+        let ac = ascii_fold(ab[i])
+        let bc = ascii_fold(bb[i])
+        if ac < bc { return .Less }
+        if ac > bc { return .Greater }
+        i += 1u64
+    }
+    if ab.len() < bb.len() { return .Less }
+    if ab.len() > bb.len() { return .Greater }
+    .Equal
+}
+
+/// True when a canvas point lies inside an axis-aligned rectangle.
+pub fn point_in_rect(px: f64, py: f64, rx: f64, ry: f64, rw: f64, rh: f64) -> bool {
+    px >= rx && px <= rx + rw && py >= ry && py <= ry + rh
+}
+
+/// Step a selection index by delta, clamping to [0, count-1]; -1 when empty.
+pub fn step_index(current: i64, delta: i64, count: u64) -> i64 {
+    if count == 0u64 { return -1i64 }
+    let n = count.to_i64()
+    if current < 0i64 {
+        if delta < 0i64 { return n - 1i64 }
+        return 0i64
+    }
+    let next = current + delta
+    if next < 0i64 { 0i64 } else if next >= n { n - 1i64 } else { next }
+}
+
+/// Absolute paths from `/` down to `path` inclusive, one per breadcrumb segment.
+pub fn breadcrumb_paths(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if path.is_empty() { return out }
+    let trimmed = if path.ends_with("/") && path.len() > 1u64 { path[0u64..path.len() - 1u64].clone() } else { path.clone() }
+    let acc: str = ""
+    let abs = trimmed.starts_with("/")
+    for part in trimmed.split("/") {
+        if part.is_empty() { continue }
+        acc = if acc.is_empty() {
+            if abs { "/$part" } else { part.clone() }
+        } else if acc == "/" {
+            "/$part"
+        } else {
+            "$acc/$part"
+        }
+        out.push(acc.clone())
+    }
+    if out.is_empty() { out.push("/") }
+    out
+}
+
+/// Breadcrumb chain from the scan root down to `current` (inclusive):
+/// `[root, root/a, root/a/b]`. Empty when `current` is outside `root`.
+pub fn crumb_chain(root: str, current: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if current.is_empty() { return out }
+    let r = if root.ends_with("/") && root.len() > 1u64 { root[0u64..root.len() - 1u64].clone() } else { root.clone() }
+    if r.is_empty() || !path_starts_with(current, r) { return out }
+    out.push(r.clone())
+    if current == r { return out }
+    let base = if r == "/" { 1u64 } else { r.len() + 1u64 }
+    if current.len() <= base { return out }
+    let rest = current[base..current.len()].clone()
+    let acc = r.clone()
+    for comp in rest.split("/") {
+        if comp.is_empty() { continue }
+        if acc == "/" { acc = "/$comp" } else { acc = "$acc/$comp" }
+        out.push(acc.clone())
+    }
+    out
+}
+
+/// Read-only view of a node's ancestors from root to `idx` as index list.
+pub fn Tree.ancestors(t: Tree, mut idx: u64) -> Vec<u64> {
+    let chain: Vec<u64> = []
+    while idx != NO_PARENT && idx < t.nodes.len() {
+        chain.push(idx)
+        idx = t.nodes[idx].parent
+    }
+    chain.reverse()
+    chain
+}

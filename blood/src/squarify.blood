@@ -1,0 +1,131 @@
+/// Squarified treemap layout (Bruls, Huizing & van Wijk) plus ring segments.
+/// Pure functions, no GTK types.
+namespace arbor
+
+@derive(Copy, Eq, Show)
+pub struct LaidRect {
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub w: f64 = 0.0
+    pub h: f64 = 0.0
+    pub index: u64 = 0u64
+}
+
+pub fn squarify(weights: [f64], x: f64, y: f64, w: f64, h: f64) -> Vec<LaidRect> {
+    let out = Vec.new<LaidRect>()
+    let n = weights.len()
+    if n == 0u64 { return out }
+    let total: f64 = 0.0
+    for wt in weights { total += wt }
+    let area = w * h
+    if total <= 0.0 || area <= 0.0 { return out }
+
+    let order: Vec<u64> = []
+    for i in 0..n { order.push(i) }
+    order.sort_by({ (a: u64, b: u64) -> Ordering =>
+        if weights[b] > weights[a] { .Less }
+        else if weights[b] < weights[a] { .Greater }
+        else { .Equal }
+    })
+
+    let scale = area / total
+    for i in 0..n {
+        out.push(LaidRect { index: i })
+    }
+    let rx = x
+    let ry = y
+    let rw = w
+    let rh = h
+    let i: u64 = 0u64
+    while i < order.len() {
+        let long = rw.min(rh)
+        let long2 = long * long
+        let row: Vec<u64> = []
+        let row_areas: Vec<f64> = []
+        row.push(order[i])
+        row_areas.push(weights[order[i]] * scale)
+        let row_total = row_areas[0u64]
+        let row_worst = row_item_worst(row_areas, row_total, long2)
+        let next_i: u64 = i + 1u64
+        let ii = next_i
+        while ii < order.len() {
+            let candidate = weights[order[ii]] * scale
+            let with_total = row_total + candidate
+            let worst = row_item_worst(row_areas, with_total, long2)
+            if candidate > 0.0 && long2 > 0.0 && with_total > 0.0 {
+                let r = (candidate * long2 / (with_total * with_total))
+                    .max(with_total * with_total / (candidate * long2))
+                if r > worst { worst = r }
+            }
+            if row_worst >= worst {
+                row.push(order[ii])
+                row_areas.push(candidate)
+                row_total = with_total
+                row_worst = worst
+                ii += 1u64
+            } else {
+                break
+            }
+        }
+        let row_area: f64 = 0.0
+        for a in row_areas { row_area += a }
+        let strip = (row_area / long).min(rw.max(rh))
+        if rh < rw {
+            let cy = ry
+            for idx in row {
+                let ch = if strip > 0.0 {
+                    (weights[idx] * scale / strip).min(ry + rh - cy)
+                } else { 0.0 }
+                out[idx] = LaidRect { x: rx, y: cy, w: strip, h: ch, index: idx }
+                cy += ch
+            }
+            rx += strip
+            rw = (rw - strip).max(0.0)
+        } else {
+            let cx = rx
+            for idx in row {
+                let cw = if strip > 0.0 {
+                    (weights[idx] * scale / strip).min(rx + rw - cx)
+                } else { 0.0 }
+                out[idx] = LaidRect { x: cx, y: ry, w: cw, h: strip, index: idx }
+                cx += cw
+            }
+            ry += strip
+            rh = (rh - strip).max(0.0)
+        }
+        i = ii
+    }
+    out
+}
+
+fn row_item_worst(areas: [f64], row_total: f64, long2: f64) -> f64 {
+    if long2 <= 0.0 || areas.len() == 0u64 || row_total <= 0.0 { return 1.0 / 0.0 }
+    let a2 = row_total * row_total
+    let worst: f64 = 0.0
+    for a in areas {
+        if a > 0.0 {
+            worst = worst.max((a * long2 / a2).max(a2 / (a * long2)))
+        }
+    }
+    worst
+}
+
+@derive(Copy, Eq, Show)
+pub struct Segment {
+    pub start: f64 = 0.0
+    pub span: f64 = 0.0
+}
+
+pub fn segments(weights: [f64]) -> Vec<Segment> {
+    let out = Vec.new<Segment>()
+    let total: f64 = 0.0
+    for wt in weights { total += wt }
+    if total <= 0.0 { return out }
+    let angle: f64 = 0.0
+    for wt in weights {
+        let span = wt / total * 360.0
+        out.push(Segment { start: angle, span })
+        angle += span
+    }
+    out
+}

@@ -1,0 +1,261 @@
+/// Trash backend (docs/06 R5-R6): GIO trash + conservative .trashinfo undo.
+/// No permanent deletion fallback anywhere.
+///
+/// Multi-device correctness notes (XDG Trash spec):
+/// * A file on the user's "home" filesystem is recorded with an absolute
+///   `Path=` in `$XDG_DATA_HOME/Trash`.
+/// * A file trashed on another mount/device goes to that mount's top-level
+///   trash (`<top>/.Trash-$uid` or `<top>/.Trash/$uid`) and its `Path=` is
+///   RELATIVE to `<top>` (verified against GIO 2.90 on a live CIFS mount).
+///   Matching only absolute paths therefore missed every foreign-partition
+///   entry; `resolve_recorded_path` reconstructs the absolute original.
+namespace arbor
+
+@derive(Eq, Show)
+pub struct TrashRecord {
+    pub original: str = ""
+    pub search_dirs: Vec<str> = []
+    /// Optional second spelling of the original (the canonical realpath when
+    /// `original` is the as-selected path, or vice versa). GIO records the path
+    /// it was given; keeping both spellings makes symlink/`..` launches match.
+    pub original_alias: str = ""
+}
+
+@derive(Eq, Show)
+pub struct TrashEntry {
+    pub files_dir: str = ""
+    pub item_name: str = ""
+    pub info_path: str = ""
+}
+
+/// Build the undo record for a path about to be trashed: the trash
+/// directories GIO would have used for it (same-device topdir trash first,
+/// then the home trash).
+pub fn undo_record(original: str) -> TrashRecord needs { fsx.Sys, std.sys.Env } {
+    let uid = "${fsx.geteuid()}"
+    let top = top_device_root(original)
+    let dirs = candidate_trash_dirs(top, uid, home_trash_dir())
+    // Canonicalize so a relative/`..` launch path still equals the absolute
+    // Path= GIO writes. realpath fails only when the item is already gone;
+    // the caller trashes an existing path, so the fallback is defensive.
+    let canonical = fsx.realpath(original) ?? original.clone()
+    TrashRecord { original: canonical, search_dirs: dirs }
+}
+
+/// Highest ancestor of `original` that lives on the same device (the mount
+/// top directory). The walk is guaranteed to terminate: `parent_path("/")`
+/// is `"/"`, so reaching the root stops the loop explicitly (the old code
+/// spun forever for any item on the root filesystem).
+pub fn top_device_root(original: str) -> str needs { fsx.Sys } {
+    let dev = match fsx.lstat(original) {
+        .Some(meta) => meta.dev,
+        .None => return parent_path(original)
+    }
+    let top = original.clone()
+    let cur = parent_path(original)
+    let steps: u64 = 0u64
+    while !cur.is_empty() && steps < 4096u64 {
+        steps += 1u64
+        let same = match fsx.lstat(cur) {
+            .Some(m) => m.dev == dev,
+            .None => false
+        }
+        if !same { break }
+        top = cur.clone()
+        let next = parent_path(cur)
+        if next == cur { break } // reached "/"
+        cur = next
+    }
+    top
+}
+
+/// Home Trash directory from XDG_DATA_HOME / HOME ("" when neither is set).
+pub fn home_trash_dir() -> str needs { std.sys.Env } {
+    let env = std.sys.Env.snapshot()
+    let data_home = match env.get("XDG_DATA_HOME") {
+        .Some(v) => v,
+        .None => ""
+    }
+    if !data_home.is_empty() { return "$data_home/Trash" }
+    let home = match env.get("HOME") {
+        .Some(h) => h,
+        .None => ""
+    }
+    if !home.is_empty() { return "$home/.local/share/Trash" }
+    ""
+}
+
+/// Ordered candidate trash directories for a device top: per-user topdir
+/// trash, admin topdir trash, then the home trash.
+pub fn candidate_trash_dirs(top: str, uid: str, home_trash: str) -> Vec<str> {
+    let dirs: Vec<str> = []
+    if !top.is_empty() {
+        dirs.push(join_path(top, ".Trash-$uid"))
+        let dot_trash = join_path(top, ".Trash")
+        dirs.push(join_path(dot_trash, uid))
+    }
+    if !home_trash.is_empty() { dirs.push(home_trash.clone()) }
+    dirs
+}
+
+/// The mount/top directory a candidate trash directory belongs to, used to
+/// resolve relative `Path=` values. Returns "" for the home Trash (whose
+/// Path= values are absolute) and for unrecognized layouts.
+pub fn trash_top_for_dir(dir: str) -> str {
+    let base = leaf_name(dir)
+    if base.starts_with(".Trash-") {
+        return parent_path(dir) // <top>/.Trash-<uid>
+    }
+    if base == "Trash" {
+        return "" // home trash: absolute Path=
+    }
+    if is_numeric_name(base) {
+        let dot_trash = parent_path(dir) // <top>/.Trash/<uid>
+        if leaf_name(dot_trash) == ".Trash" {
+            return parent_path(dot_trash)
+        }
+    }
+    ""
+}
+
+fn is_numeric_name(s: str) -> bool {
+    if s.is_empty() { return false }
+    for b in std.bytes.of_str(s) {
+        if b < 48u8 || b > 57u8 { return false }
+    }
+    true
+}
+
+/// Lexically normalize an absolute or relative path: collapse repeated
+/// slashes, drop `.` components and resolve `..` where possible.
+pub fn normalize_path(path: str) -> str {
+    if path.is_empty() { return "" }
+    let absolute = path.starts_with("/")
+    let comps: Vec<str> = []
+    for part in path.split("/") {
+        if part.is_empty() || part == "." { continue }
+        if part == ".." {
+            if comps.len() > 0u64 && comps[comps.len() - 1u64] != ".." {
+                let _ = try { comps.pop()? } catch { NotFound { .. } => "" }
+            } else if !absolute {
+                comps.push("..")
+            }
+            continue
+        }
+        comps.push(part.clone())
+    }
+    let out: str = if absolute { "/" } else { "" }
+    let i: u64 = 0u64
+    for c in comps {
+        if i > 0u64 { out.push("/") }
+        out.push(c)
+        i += 1u64
+    }
+    if out.is_empty() { return "." }
+    out
+}
+
+/// Reconstruct the absolute original path recorded in a `.trashinfo` file.
+/// Absolute records normalize as-is; relative records resolve against the
+/// top directory of the trash directory that holds them.
+pub fn resolve_recorded_path(raw: str, trash_dir: str) -> str {
+    if raw.is_empty() { return "" }
+    let norm = normalize_path(raw)
+    if norm.starts_with("/") { return norm }
+    let top = trash_top_for_dir(trash_dir)
+    if top.is_empty() { return norm }
+    normalize_path(join_path(top, norm))
+}
+
+/// Find the newest trash entry whose recorded `Path=` matches `original`.
+/// Handles both absolute (home trash) and relative (topdir trash) records.
+pub fn find_entry(record: TrashRecord) -> Option<TrashEntry> needs { std.sys.Fs, fsx.Sys } {
+    let best_time: i64 = -9223372036854775807i64 - 1i64
+    let best: Option<TrashEntry> = .None
+    let wanted = normalize_path(record.original)
+    let wanted_alias = normalize_path(record.original_alias)
+    for dir in record.search_dirs {
+        let info_dir = join_path(dir, "info")
+        let files_dir = join_path(dir, "files")
+        let infos = try { std.sys.Fs.list(info_dir)? } catch { std.sys.IoError { .. } => continue }
+        for e in infos {
+            if !e.name.ends_with(".trashinfo") { continue }
+            let info_path = join_path(info_dir, e.name)
+            let content = try { std.sys.Fs.read_text(info_path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => continue }
+            let raw = recorded_path(content)
+            let resolved = resolve_recorded_path(raw, dir)
+            let direct = normalize_path(raw)
+            let matched = resolved == wanted || direct == wanted
+                || (!wanted_alias.is_empty()
+                    && (resolved == wanted_alias || direct == wanted_alias))
+            if !matched { continue }
+            let dot = e.name.rfind(".") ?? continue
+            let item_name = e.name[0u64..dot].clone()
+            let item_path = join_path(files_dir, item_name)
+            if fsx.lstat(item_path).is_none() { continue }
+            let info_st = fsx.lstat(info_path) ?? continue
+            let mtime = info_st.mtime
+            if best.is_none() || mtime > best_time {
+                best_time = mtime
+                best = .Some(TrashEntry { files_dir: files_dir.clone(), item_name, info_path })
+            }
+        }
+    }
+    best
+}
+
+fn hex_nibble(c: u8) -> Option<u8> {
+    if c >= 48u8 && c <= 57u8 { return .Some((c - 48u8)) }
+    if c >= 65u8 && c <= 70u8 { return .Some((c - 55u8)) }
+    if c >= 97u8 && c <= 102u8 { return .Some((c - 87u8)) }
+    .None
+}
+
+/// Extract the percent-decoded `Path=` value from `.trashinfo` content.
+pub fn recorded_path(content: str) -> str {
+    let raw: str = ""
+    for line in content.lines() {
+        if line.starts_with("Path=") {
+            raw = line[5u64..line.len()].trim().clone()
+            break
+        }
+    }
+    if !raw.contains("%") { return raw }
+    let bs = std.bytes.of_str(raw)
+    let out: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < bs.len() {
+        if bs[i] == 37u8 && i + 2u64 < bs.len() {
+            let hi = hex_nibble(bs[i + 1u64]) ?? return ""
+            let lo = hex_nibble(bs[i + 2u64]) ?? return ""
+            out.push(hi * 16u8 + lo)
+            i += 3u64
+        } else {
+            out.push(bs[i])
+            i += 1u64
+        }
+    }
+    try { std.text.from_utf8(out)? } catch { std.Malformed { .. } => "" }
+}
+
+/// Restore a trashed item to its original path. Refuses to overwrite,
+/// requires the parent directory to exist and leaves the trash entry intact
+/// on any failure. Cross-device trash locations are handled by a staged
+/// copy+publish inside `fsx.restore_move`.
+pub fn restore(entry: TrashEntry, original: str) -> Result<(), str> needs { fsx.Sys, std.sys.Fs } {
+    let from = join_path(entry.files_dir, entry.item_name)
+    if fsx.lstat(from).is_none() { return .Err("trashed item is gone") }
+    if fsx.lstat(original).is_some() { return .Err("original path already exists") }
+    let parent = parent_path(original)
+    if parent.is_empty() { return .Err("no parent directory") }
+    let pm = fsx.lstat(parent) ?? return .Err("original parent directory is gone")
+    if pm.is_dir == 0i32 { return .Err("original parent directory is gone") }
+    if !fsx.restore_move(from, original) { return .Err("could not move item back from Trash") }
+    let _ = try { std.sys.Fs.remove(entry.info_path)? } catch { std.sys.IoError { .. } => {} }
+    .Ok(())
+}
+
+/// Move an item to the Trash via GIO (no deletion fallback).
+pub fn trash(path: str) -> bool needs { gioextra.Sys } {
+    gioextra.trash_file(path)
+}

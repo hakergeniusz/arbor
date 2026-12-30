@@ -1,0 +1,56 @@
+/// Deterministic chart palette (docs/10 §5): golden-angle hue per root child,
+/// depth-varied HSL; permission errors render red.
+namespace arbor
+
+pub const ERROR_COLOR: str = "#e01b24"
+pub const DEGENERATE_COLOR: str = "#9a9996"
+
+pub fn color_for_indexed(idx: u64, depth: f64) -> str {
+    let hue = (idx.to_f64() * 137.508) % 360.0
+    let light = 42.0 + ((depth - 1.0) * 9.0).rem_euclid(26.0) - 8.0
+    let sat = 62.0 - ((depth - 1.0) * 4.0).rem_euclid(18.0)
+    hsl_to_css(hue, clamp(sat, 30.0, 75.0), clamp(light, 25.0, 65.0))
+}
+
+pub fn hsl_to_css(h: f64, s: f64, l: f64) -> str {
+    "hsl(${h.to_i64()}, ${s.to_i64()}%, ${l.to_i64()}%)"
+}
+
+fn clamp(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo { return lo }
+    if v > hi { return hi }
+    v
+}
+
+/// Deterministic RGBA for Cairo canvas drawing from a palette index/depth.
+pub fn rgba_for_indexed(idx: u64, depth: f64) -> (f64, f64, f64) {
+    let hue = (idx.to_f64() * 137.508) % 360.0
+    let light = clamp(42.0 + ((depth - 1.0) * 9.0).rem_euclid(26.0) - 8.0, 25.0, 65.0) / 100.0
+    let sat = clamp(62.0 - ((depth - 1.0) * 4.0).rem_euclid(18.0), 30.0, 75.0) / 100.0
+    hsl_to_rgb(hue, sat, light)
+}
+
+pub const ERROR_R: f64 = 0.878f64
+pub const ERROR_G: f64 = 0.106f64
+pub const ERROR_B: f64 = 0.141f64
+pub const DEGENERATE_R: f64 = 0.604f64
+pub const DEGENERATE_G: f64 = 0.600f64
+pub const DEGENERATE_B: f64 = 0.588f64
+
+/// HSL to linear RGB (h in degrees, s and l in 0..1).
+pub fn hsl_to_rgb(h: f64, s: f64, l: f64) -> (f64, f64, f64) {
+    let c = (1.0 - (2.0 * l - 1.0).abs()) * s
+    let hp = h / 60.0
+    let x = c * (1.0 - ((hp % 2.0) - 1.0).abs())
+    let m = l - c / 2.0
+    let r: f64 = 0.0
+    let g: f64 = 0.0
+    let b: f64 = 0.0
+    if hp < 1.0 { r = c; g = x; b = 0.0 }
+    else if hp < 2.0 { r = x; g = c; b = 0.0 }
+    else if hp < 3.0 { r = 0.0; g = c; b = x }
+    else if hp < 4.0 { r = 0.0; g = x; b = c }
+    else if hp < 5.0 { r = x; g = 0.0; b = c }
+    else { r = c; g = 0.0; b = x }
+    (r + m, g + m, b + m)
+}
